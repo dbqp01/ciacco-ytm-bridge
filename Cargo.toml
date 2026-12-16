@@ -1,12 +1,13 @@
 [package]
 name = "ciacco-ytm-bridge"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "External YouTube Music HTTP plugin sidecar for Ciacco v5 (rustypipe dependency with media fallback, GPL-3.0 process boundary)"
+description = "External YouTube Music HTTP plugin sidecar for Ciacco v5 (rustypipe dependency with local range proxy, GPL-3.0 process boundary)"
 
 [dependencies]
 axum = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
 rustypipe = { version = "0.11.4", default-features = false, features = ["rustls-tls-webpki-roots", "userdata"] }

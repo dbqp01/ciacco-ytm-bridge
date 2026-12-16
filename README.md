@@ -4,17 +4,19 @@ Plugin HTTP externo de **YouTube Music** para Ciacco v5 (`"runtime": "http"`).
 Vive en su propio repo/proceso con su propia licencia (**GPL-3.0-or-later**, ver `LICENSE` y `NOTICE`): no enlaza ni contamina el núcleo MIT de Ciacco.
 
 - **Catálogo y biblioteca (`rustypipe` 0.11.4 como dependencia Cargo):** inicio con estantes nativos (`/v1/home`), búsqueda, álbumes, playlists, artistas, radio, relacionados, letras y playlists/Me gusta/suscripciones de la cuenta, con paginación real por continuaciones. RustyPipe se actualiza cambiando la versión del crate, sin copiar ni mantener su código dentro del bridge.
-- **Audio nativo en Ciacco:** `/v1/streams/resolve` intenta primero RustyPipe y comprueba que la URL acepte un `Range` más allá de los primeros 2 MiB. Si lo acepta, devuelve esa URL directa; Ciacco la reproduce con su `HttpRangeSource` + `SymphoniaDecoder` + motor/EQ/Sinestecia, como si fuera un FLAC local. No hay reproductor embebido ni audio "externo".
+- **Audio nativo en Ciacco:** `/v1/streams/resolve` devuelve siempre una URL local estable (`/v1/audio/{remoteId}`) con `Range`/`206`. El bridge obtiene el audio por detrás mediante un proxy con caché de prefijo en memoria y entrega los bytes a medida que llegan, sin esperar a descargar la pista completa. Ciacco lo reproduce con su `HttpRangeSource` + `SymphoniaDecoder` + motor/EQ/Sinestecia, como si fuera un FLAC local. No hay reproductor embebido ni audio "externo".
 - **Descargas:** Ciacco descarga la misma pista resuelta a `downloads/<plugin>/...` y la indexa en la biblioteca.
-- **Servicio gestionado (plug and play):** el manifiesto 0.4.0 declara `service.artifacts` con las URLs de release, SHA-256 y rutas de `ciacco-ytm-bridge.exe` y `yt-dlp.exe`. Tras la confirmación explícita del usuario, Ciacco los descarga, verifica el hash, los instala en `<app_data>/services/ytm-bridge/versions/...`, arranca el sidecar, espera `/v1/health` y supervisa el proceso. Al detener, desinstalar o cerrar Ciacco se termina el proceso hijo. No hace falta abrir una consola ni lanzar el bridge a mano.
+- **Servicio gestionado (plug and play):** el manifiesto 0.5.0 declara `service.artifacts` con las URLs de release, SHA-256 y rutas de `ciacco-ytm-bridge.exe` y `yt-dlp.exe`. Tras la confirmación explícita del usuario, Ciacco los descarga, verifica el hash, los instala en `<app_data>/services/ytm-bridge/versions/...`, arranca el sidecar, espera `/v1/health` y supervisa el proceso. Al detener, desinstalar o cerrar Ciacco se termina el proceso hijo. No hace falta abrir una consola ni lanzar el bridge a mano.
 - **Apagado por defecto:** el manifiesto declara `"defaultEnabled": false`; el plugin no se activa ni descarga nada hasta que el usuario confirma la conexión.
 
 ## Cómo resuelve el audio
 
-1. **RustyPipe (`iOS`) y sonda de rangos:** RustyPipe resuelve la pista y el bridge pide un tramo pequeño más allá de los primeros 2 MiB. Si responde `206 Partial Content` con el `Content-Range` correcto, se usa esa URL. Esto mantiene a RustyPipe como fuente principal y permitirá aprovechar automáticamente una futura versión que corrija los rangos.
-2. **Respaldo multimedia `yt-dlp.exe` (cliente `visionos`):** en RustyPipe 0.11.4 los demás clientes fallan en la extracción JS actual y las URLs `iOS` rechazan con `403` los rangos que empiezan pasados los primeros 2 MiB. Cuando la sonda lo detecta, el bridge pide a yt-dlp una URL `visionos`, que sí acepta `Range` arbitrarias. La URL se cachea en memoria hasta su expiración (máx. 6 h).
-3. **Archivo local cacheado (`<cache>/media/*.m4a`):** si la URL directa falla, yt-dlp descarga la pista y el bridge la sirve por `GET /v1/media/{archivo}` con `Accept-Ranges`/`206`.
-4. **RustyPipe directo como último recurso:** solo si no hay yt-dlp ni archivo cacheado. La reproducción puede quedar limitada a los primeros 2 MiB con la versión actual.
+1. **Proxy local estable:** `/v1/streams/resolve` no devuelve URLs de CDN ni depende de sondas de 2 MiB. Devuelve `http://127.0.0.1:47910/v1/audio/{remoteId}` con el mismo Bearer, `mime`, `bitrate` y `expiresAt: null`. Ciacco pide rangos a esa URL; el proxy responde `206` con `Content-Range`/`Content-Length` y sirve el primer byte en cuanto está disponible, sin descargar la pista completa.
+2. **RustyPipe (`iOS`) como fuente primaria:** resuelve la pista y cubre el primer MiB desde su URL `iOS` (con caché de bloques de 256 KiB y deduplicación de descargas concurrentes en memoria, hasta 8 MiB por pista). Si la URL caduca o responde `401/403/410/416`, el bridge pide una URL nueva y reintenta el rango sin reiniciar el proceso ni el reproductor.
+3. **Rango completo con `yt-dlp.exe` (`visionos`, itag 140):** en segundo plano, mientras Ciacco ya empieza a reproducir el primer MiB, el bridge resuelve una URL `visionos` que acepta `Range` más allá del primer MiB. Al cruzar el umbral se sirve desde esa URL, también por el mismo proxy local. La resolución concurrente se deduplica y la URL se cachea en memoria hasta su expiración (máx. 6 h).
+4. **Archivos locales heredados:** `/v1/media/{archivo}` sigue sirviendo las descargas completas que existan en `<cache>/media/*.m4a` de versiones anteriores, con `Range`/`206`. La descarga completa ya no es el camino normal de reproducción.
+
+Cada pista activa mantiene una caché LRU de hasta 8 pistas en memoria. El primer `resolve` en frío ronda 0,3–1,2 s según la latencia de YouTube; los rangos ya cacheados se sirven en milisegundos. Si se pide un seek lejano justo al empezar, puede esperar a que termine la resolución en segundo plano de `yt-dlp` (unos segundos); en reproducción secuencial normal la URL completa suele estar lista antes de cruzar el primer MiB.
 
 `dist/yt-dlp.exe` es un ejecutable independiente (Unlicense) que puede actualizarse con `.\dist\yt-dlp.exe -U`. Si `rustypipe-botguard` está en `PATH` o junto al ejecutable, rustypipe lo usa para tokens PO en las operaciones autenticadas.
 
@@ -86,7 +88,8 @@ Todos requieren `Authorization: Bearer <token>` salvo `/v1/health`.
 - `GET /v1/health`
 - `GET /v1/home` — estantes para Home (éxitos, tendencias, artistas, mezclas, nuevos álbumes y videos)
 - `GET /v1/search?q=&kind=track|video|album|playlist|artist|main&page=0` (con `next_page`)
-- `POST /v1/streams/resolve` — cuerpo `{ "remoteId": "...", "quality": null | "low" }` → `{ url, headers, mime, bitrate, expiresAt }`
+- `POST /v1/streams/resolve` — cuerpo `{ "remoteId": "...", "quality": null | "low" }` → `{ url: "http://127.0.0.1:47910/v1/audio/...", headers, mime, bitrate, expiresAt: null }` (proxy local estable; el audio de 128 kbps AAC itag 140 es la ruta preferida)
+- `GET /v1/audio/{remoteId}` — proxy de audio con `Range`/`206`, `Content-Range`, `Content-Length` y `416` fuera de rango; requiere Bearer
 - `GET /v1/albums/{id}`
 - `GET /v1/playlists/{id}` — recorre continuaciones (tope 200 páginas / 10 s) y marca `incomplete: true` si se corta; conserva lo importado
 - `GET /v1/artists/{id}` — pistas, álbumes, playlists, artistas similares, radio y descripción
