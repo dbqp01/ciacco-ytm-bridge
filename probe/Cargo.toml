@@ -1,0 +1,12 @@
+[package]
+name = "ciacco-ytm-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Manual end-to-end probe: YTM bridge streams enter Ciacco's native audio engine"
+
+[dependencies]
+# Optional sibling checkout of Ciacco for the manual end-to-end probe.
+ciacco-core = { path = "../../Ciacco-dev/crates/ciacco-core" }
+serde_json = "1"

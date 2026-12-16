@@ -1,0 +1,18 @@
+ciacco-ytm-bridge — third-party components / licenses
+
+This repository and its binaries in `dist/` are a separate program and process
+boundary from Ciacco. It is licensed under GPL-3.0-or-later (see `LICENSE`).
+Ciacco's core (`ciacco-core`) remains MIT and is not linked into this project's
+distributed binaries.
+
+- ciacco-ytm-bridge (this repository): GPL-3.0-or-later, author dbqp01.
+- rustypipe 0.11.4 (https://crates.io/crates/rustypipe): GPL-3.0; statically
+  linked as a Rust crate.
+- yt-dlp (https://github.com/yt-dlp/yt-dlp), distributed as the standalone
+  executable `dist/yt-dlp.exe`: Unlicense. Invoked as a separate process, never
+  linked.
+- rustypipe-botguard (optional external helper from the rustypipe project),
+  discovered on PATH or beside the executable when present: GPL-3.0.
+- probe/ (development-only end-to-end test crate): depends on the local
+  `ciacco-core` crate (MIT) only for testing; not part of the distributed
+  binaries or plugin package.

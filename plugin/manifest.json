@@ -1,0 +1,50 @@
+{
+  "id": "ytm-bridge",
+  "name": "YouTube Music Bridge",
+  "version": "0.4.0",
+  "apiVersion": 1,
+  "runtime": "http",
+  "endpoint": "http://127.0.0.1:47910",
+  "description": "Fuente comunitaria de YouTube Music (catalogo, biblioteca, suscripciones, radio, letras y descargas) con audio nativo via HTTP Range en el motor de Ciacco. Servicio externo gestionado: Ciacco verifica su SHA-256, lo instala aparte del nucleo MIT y supervisa el proceso local. Usa rustypipe como dependencia (GPL-3.0-or-later) y respaldo multimedia yt-dlp; no usa el conector oficial de Google.",
+  "author": "dbqp01",
+  "license": "GPL-3.0-or-later",
+  "icon": "music",
+  "accentColor": "#ff0033",
+  "defaultEnabled": false,
+  "capabilities": ["home", "health", "search", "lyrics", "stream", "download", "import_playlists", "import_likes", "import_subscriptions", "auth"],
+  "allowedDomains": [],
+  "allowLocalhost": true,
+  "service": {
+    "artifacts": [
+      {
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.4.0/ciacco-ytm-bridge.exe",
+        "sha256": "488d3b4cb2763d9f1efba3ec344d95a83a16ca0e0efb183acfb868937c7bb53d",
+        "file": "ciacco-ytm-bridge.exe"
+      },
+      {
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.4.0/yt-dlp.exe",
+        "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+        "file": "yt-dlp.exe"
+      }
+    ],
+    "executable": "ciacco-ytm-bridge.exe",
+    "args": [],
+    "startupTimeoutMs": 20000
+  },
+  "configSchema": [
+    {
+      "key": "baseUrl",
+      "label": "URL del bridge (opcional; por defecto http://127.0.0.1:47910)",
+      "type": "url",
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "bearerToken",
+      "label": "Token Bearer (opcional: se descubre automaticamente desde sidecar.json en este equipo; solo para conexiones remotas)",
+      "type": "string",
+      "required": false,
+      "secret": true
+    }
+  ]
+}

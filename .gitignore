@@ -1,0 +1,11 @@
+/target/
+**/target/
+/dist/
+/.rustypipe-cache/
+**/.rustypipe-cache/
+/.cargo/
+*.log
+.env
+.env.*
+cookies.txt
+sidecar.json
