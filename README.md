@@ -4,9 +4,10 @@ Plugin HTTP externo de **YouTube Music** para Ciacco v5 (`"runtime": "http"`).
 Vive en su propio repo/proceso con su propia licencia (**GPL-3.0-or-later**, ver `LICENSE` y `NOTICE`): no enlaza ni contamina el núcleo MIT de Ciacco.
 
 - **Catálogo y biblioteca (`rustypipe` 0.11.4 como dependencia Cargo):** inicio con estantes nativos (`/v1/home`), búsqueda, álbumes, playlists, artistas, radio, relacionados, letras y playlists/Me gusta/suscripciones de la cuenta, con paginación real por continuaciones. RustyPipe se actualiza cambiando la versión del crate, sin copiar ni mantener su código dentro del bridge.
+- **Portadas y metadatos en 0.5.1:** las imágenes se sirven mediante `/v1/artwork/{id}` con lista blanca de hosts de YouTube, verificación de tipo de imagen, deduplicación, caché en memoria y en disco; ya no se exponen URLs externas que Ciacco debía descartar. Los ítems incompletos se completan con `music_details` (título, artistas, álbum cuando la fuente lo expone, duración y portada), con caché y tiempo límite. Si YouTube Music no publica un álbum para un video o una mezcla, el campo queda vacío: no se inventa.
 - **Audio nativo en Ciacco:** `/v1/streams/resolve` devuelve siempre una URL local estable (`/v1/audio/{remoteId}`) con `Range`/`206`. El bridge obtiene el audio por detrás mediante un proxy con caché de prefijo en memoria y entrega los bytes a medida que llegan, sin esperar a descargar la pista completa. Ciacco lo reproduce con su `HttpRangeSource` + `SymphoniaDecoder` + motor/EQ/Sinestecia, como si fuera un FLAC local. No hay reproductor embebido ni audio "externo".
 - **Descargas:** Ciacco descarga la misma pista resuelta a `downloads/<plugin>/...` y la indexa en la biblioteca.
-- **Servicio gestionado (plug and play):** el manifiesto 0.5.0 declara `service.artifacts` con las URLs de release, SHA-256 y rutas de `ciacco-ytm-bridge.exe` y `yt-dlp.exe`. Tras la confirmación explícita del usuario, Ciacco los descarga, verifica el hash, los instala en `<app_data>/services/ytm-bridge/versions/...`, arranca el sidecar, espera `/v1/health` y supervisa el proceso. Al detener, desinstalar o cerrar Ciacco se termina el proceso hijo. No hace falta abrir una consola ni lanzar el bridge a mano.
+- **Servicio gestionado (plug and play):** el manifiesto 0.5.1 declara `service.artifacts` con las URLs de release, SHA-256 y rutas de `ciacco-ytm-bridge.exe` y `yt-dlp.exe`. Tras la confirmación explícita del usuario, Ciacco los descarga, verifica el hash, los instala en `<app_data>/services/ytm-bridge/versions/...`, arranca el sidecar, espera `/v1/health` y supervisa el proceso. Al detener, desinstalar o cerrar Ciacco se termina el proceso hijo. No hace falta abrir una consola ni lanzar el bridge a mano.
 - **Apagado por defecto:** el manifiesto declara `"defaultEnabled": false`; el plugin no se activa ni descarga nada hasta que el usuario confirma la conexión.
 
 ## Cómo resuelve el audio
@@ -90,6 +91,7 @@ Todos requieren `Authorization: Bearer <token>` salvo `/v1/health`.
 - `GET /v1/search?q=&kind=track|video|album|playlist|artist|main&page=0` (con `next_page`)
 - `POST /v1/streams/resolve` — cuerpo `{ "remoteId": "...", "quality": null | "low" }` → `{ url: "http://127.0.0.1:47910/v1/audio/...", headers, mime, bitrate, expiresAt: null }` (proxy local estable; el audio de 128 kbps AAC itag 140 es la ruta preferida)
 - `GET /v1/audio/{remoteId}` — proxy de audio con `Range`/`206`, `Content-Range`, `Content-Length` y `416` fuera de rango; requiere Bearer
+- `GET /v1/artwork/{id}` — proxy de portadas con caché en memoria/disco, `Content-Type` de imagen y `Cache-Control` inmutable; en loopback no requiere Bearer porque el `<Image>` de QML no envía cabeceras, fuera de loopback sí
 - `GET /v1/albums/{id}`
 - `GET /v1/playlists/{id}` — recorre continuaciones (tope 200 páginas / 10 s) y marca `incomplete: true` si se corta; conserva lo importado
 - `GET /v1/artists/{id}` — pistas, álbumes, playlists, artistas similares, radio y descripción
@@ -116,8 +118,8 @@ cargo test --manifest-path probe\Cargo.toml -- --nocapture --test-threads=1
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --release -- -D warnings
-cargo test
+cargo clippy --release --locked -- -D warnings
+cargo test --locked
 cargo build --release
 ```
 

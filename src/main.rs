@@ -6,7 +6,7 @@ use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,12 +17,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
+use futures_util::StreamExt;
 use rustypipe::client::{ClientType, RustyPipe};
 use rustypipe::model::paginator::{ContinuationEndpoint, Paginator};
 use rustypipe::model::traits::FromYtItem;
 use rustypipe::model::{
-    AlbumItem, ArtistItem, AudioFormat, MusicAlbum, MusicArtist, MusicItem, MusicPlaylist,
-    MusicPlaylistItem, Thumbnail, TrackItem, VideoItem, VideoPlayer,
+    AlbumItem, ArtistItem, AudioFormat, MusicAlbum, MusicArtist, MusicPlaylist, MusicPlaylistItem,
+    Thumbnail, TrackItem, VideoItem, VideoPlayer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,18 +38,47 @@ const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_PAGE: u32 = 50;
 const MAX_PLAYLIST_PAGES: usize = 200;
 const PLAYLIST_TIME_BUDGET: Duration = Duration::from_secs(10);
-// RustyPipe's iOS client serves the first MiB quickly, while yt-dlp's
-// visionOS URL handles arbitrary ranges and takes a few seconds to resolve.
-// The local proxy starts with the former and switches to the latter in the
-// background, before playback reaches the boundary.
-const AUDIO_PREFIX_LIMIT: u64 = 1024 * 1024;
 const AUDIO_CHUNK_BYTES: u64 = 256 * 1024;
 const AUDIO_PREFIX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_TRACK_CACHE_CAP: usize = 8;
 const PREFERRED_YTDLP_ITAG: u32 = 140;
 const PAGE_CACHE_CAP: usize = 256;
 const PAGE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const SEARCH_CACHE_CAP: usize = 256;
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const HOME_CACHE_TTL: Duration = Duration::from_secs(90);
+const ARTWORK_URL_CAP: usize = 1024;
+const ARTWORK_MEMORY_CAP: usize = 128;
+const ARTWORK_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const ARTWORK_MAX_BYTES: usize = 8 * 1024 * 1024;
+const ARTWORK_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const ARTWORK_ALLOWED_HOSTS: &[&str] = &[
+    "yt3.googleusercontent.com",
+    "yt4.googleusercontent.com",
+    "lh3.googleusercontent.com",
+    "yt3.ggpht.com",
+    "yt4.ggpht.com",
+    "i.ytimg.com",
+    "img.youtube.com",
+];
 const YTDLP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+const YOUTUBE_HOME_URL: &str = "https://www.youtube.com/";
+const VISIONOS_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const VISIONOS_CLIENT_NAME: &str = "VISIONOS";
+const VISIONOS_CLIENT_VERSION: &str = "1.02";
+const VISIONOS_CLIENT_HEADER_NAME: &str = "101";
+const VISIONOS_CLIENT_HEADER_VERSION: &str = "1.02";
+const NAVIGATION_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const VISIONOS_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const VISIONOS_VISITOR_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const VISIONOS_PLAYER_TIMEOUT: Duration = Duration::from_secs(8);
+const TRACK_DETAILS_TIMEOUT: Duration = Duration::from_secs(6);
+const TRACK_DETAILS_CACHE_CAP: usize = 512;
+const TRACK_DETAILS_TTL: Duration = Duration::from_secs(30 * 60);
+const TRACK_DETAILS_NEGATIVE_TTL: Duration = Duration::from_secs(5 * 60);
+const TRACK_DETAILS_CONCURRENCY: usize = 6;
 
 struct AppState {
     rp: RustyPipe,
@@ -61,6 +91,40 @@ struct AppState {
     bind_addr: SocketAddr,
     audio_tracks: Mutex<HashMap<String, CachedAudioTrack>>,
     page_cache: Mutex<HashMap<String, PageChain>>,
+    search_cache: Mutex<HashMap<String, CachedSearch>>,
+    home_cache: Mutex<Option<CachedHome>>,
+    artwork_urls: Mutex<HashMap<String, String>>,
+    artwork_memory: Mutex<HashMap<String, CachedArtwork>>,
+    artwork_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    visitor: AsyncMutex<Option<CachedVisitor>>,
+    track_details_cache: Mutex<HashMap<String, CachedTrackDetails>>,
+}
+
+struct CachedVisitor {
+    value: String,
+    at: Instant,
+}
+
+struct CachedTrackDetails {
+    track: Option<TrackItem>,
+    at: Instant,
+}
+
+struct CachedSearch {
+    result: PluginSearchResult,
+    at: Instant,
+}
+
+struct CachedHome {
+    feed: PluginHomeFeed,
+    at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedArtwork {
+    bytes: Bytes,
+    mime: String,
+    at: Instant,
 }
 
 struct CachedAudioTrack {
@@ -76,7 +140,6 @@ struct ProxyTrack {
     secondary: AsyncRwLock<Option<UpstreamStream>>,
     primary_resolve: AsyncMutex<()>,
     secondary_resolve: AsyncMutex<()>,
-    secondary_spawned: AtomicBool,
     cache: AsyncMutex<PrefixCache>,
     prefix_fill: AsyncMutex<()>,
 }
@@ -94,6 +157,16 @@ struct UpstreamStream {
     headers: HashMap<String, String>,
     expires_unix: u64,
     itag: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct VisionosAudioFormat {
+    url: String,
+    mime: String,
+    total_len: u64,
+    bitrate: Option<u32>,
+    itag: u32,
+    expires_unix: u64,
 }
 
 impl UpstreamStream {
@@ -172,7 +245,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginTrack {
     remote_id: String,
@@ -181,9 +254,15 @@ struct PluginTrack {
     album: String,
     duration_ms: u64,
     artwork_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bitrate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lossless: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginAlbum {
     remote_id: String,
@@ -193,7 +272,7 @@ struct PluginAlbum {
     artwork_url: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginPlaylist {
     remote_id: String,
@@ -203,7 +282,7 @@ struct PluginPlaylist {
 }
 
 /// Extension item used by `kind=artist|main` and `/v1/artists/{id}`.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginArtist {
     remote_id: String,
@@ -212,7 +291,7 @@ struct PluginArtist {
     subscriber_count: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum PluginSearchItem {
     Track(PluginTrack),
@@ -221,14 +300,14 @@ enum PluginSearchItem {
     Artist(PluginArtist),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginSearchResult {
     items: Vec<PluginSearchItem>,
     next_page: Option<u32>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginHomeShelf {
     id: String,
@@ -237,7 +316,7 @@ struct PluginHomeShelf {
     items: Vec<PluginSearchItem>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginHomeFeed {
     shelves: Vec<PluginHomeShelf>,
@@ -378,76 +457,335 @@ fn best_thumb(thumbs: &[Thumbnail]) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-fn map_track(track: &TrackItem, fallback_album: &str) -> PluginTrack {
+fn artwork_id_for(url: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("a{hash:016x}")
+}
+
+fn valid_artwork_upstream(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port().is_some_and(|port| port != 443)
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    ARTWORK_ALLOWED_HOSTS
+        .contains(&host.as_str())
+        .then_some(url)
+}
+
+fn valid_artwork_id(id: &str) -> bool {
+    id.len() == 17 && id.starts_with('a') && id[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn artwork_registry_file(state: &AppState, id: &str) -> PathBuf {
+    state
+        .cache_dir
+        .join("artwork")
+        .join("urls")
+        .join(format!("{id}.url"))
+}
+
+fn remember_artwork_upstream(state: &AppState, id: &str, canonical: &str) {
+    let mut registry = state.artwork_urls.lock().unwrap();
+    if registry.contains_key(id) {
+        return;
+    }
+    if registry.len() >= ARTWORK_URL_CAP {
+        if let Some(victim) = registry.keys().next().cloned() {
+            registry.remove(&victim);
+        }
+    }
+    registry.insert(id.to_string(), canonical.to_string());
+}
+
+fn persist_artwork_upstream(state: &AppState, id: &str, canonical: &str) {
+    let path = artwork_registry_file(state, id);
+    if path.is_file() {
+        return;
+    }
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".{id}.{}.{nonce}.tmp", std::process::id()));
+    if std::fs::write(&tmp, canonical).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn artwork_upstream_for(state: &AppState, id: &str) -> Option<String> {
+    if let Some(upstream) = state.artwork_urls.lock().unwrap().get(id).cloned() {
+        return Some(upstream);
+    }
+    let raw = std::fs::read_to_string(artwork_registry_file(state, id)).ok()?;
+    let canonical = valid_artwork_upstream(raw.trim())?.as_str().to_string();
+    if artwork_id_for(&canonical) != id {
+        return None;
+    }
+    remember_artwork_upstream(state, id, &canonical);
+    Some(canonical)
+}
+
+fn artwork_proxy_url(state: &AppState, upstream: Option<String>) -> Option<String> {
+    let upstream = upstream?;
+    let url = valid_artwork_upstream(&upstream)?;
+    let canonical = url.as_str().to_string();
+    let id = artwork_id_for(&canonical);
+    let was_known = state.artwork_urls.lock().unwrap().contains_key(&id);
+    remember_artwork_upstream(state, &id, &canonical);
+    if !was_known {
+        persist_artwork_upstream(state, &id, &canonical);
+    }
+    Some(format!(
+        "http://{}/v1/artwork/{id}",
+        public_host_port(state.bind_addr)
+    ))
+}
+
+fn map_track(state: &AppState, track: &TrackItem, fallback_album: &str) -> PluginTrack {
     let album = track
         .album
         .as_ref()
         .map(|a| a.name.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_album.to_string());
+        .or_else(|| (!fallback_album.trim().is_empty()).then(|| fallback_album.trim().to_string()))
+        .unwrap_or_default();
+    let mut artists: Vec<String> = track
+        .artists
+        .iter()
+        .map(|a| a.name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    artists.dedup();
     PluginTrack {
         remote_id: track.id.clone(),
-        title: track.name.clone(),
-        artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+        title: if track.name.trim().is_empty() {
+            track.id.clone()
+        } else {
+            track.name.clone()
+        },
+        artists,
         album,
         duration_ms: u64::from(track.duration.unwrap_or(0)) * 1000,
-        artwork_url: best_thumb(&track.cover),
+        artwork_url: artwork_proxy_url(state, best_thumb(&track.cover)),
+        mime_type: None,
+        bitrate: None,
+        lossless: Some(false),
     }
 }
 
-fn map_video(video: &VideoItem) -> PluginTrack {
+fn map_video(state: &AppState, video: &VideoItem) -> PluginTrack {
+    let artists: Vec<String> = video
+        .channel
+        .as_ref()
+        .map(|channel| channel.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .into_iter()
+        .collect();
     PluginTrack {
         remote_id: video.id.clone(),
-        title: video.name.clone(),
-        artists: video
-            .channel
-            .as_ref()
-            .map(|channel| channel.name.clone())
-            .filter(|name| !name.is_empty())
-            .into_iter()
-            .collect(),
+        title: if video.name.trim().is_empty() {
+            video.id.clone()
+        } else {
+            video.name.clone()
+        },
+        artists,
         album: String::new(),
         duration_ms: u64::from(video.duration.unwrap_or(0)) * 1000,
-        artwork_url: best_thumb(&video.thumbnail),
+        artwork_url: artwork_proxy_url(state, best_thumb(&video.thumbnail)),
+        mime_type: None,
+        bitrate: None,
+        lossless: Some(false),
     }
 }
 
-fn map_album(album: &AlbumItem) -> PluginAlbum {
+fn map_album(state: &AppState, album: &AlbumItem) -> PluginAlbum {
     PluginAlbum {
         remote_id: album.id.clone(),
         title: album.name.clone(),
         artists: album.artists.iter().map(|a| a.name.clone()).collect(),
         year: album.year.map(u32::from),
-        artwork_url: best_thumb(&album.cover),
+        artwork_url: artwork_proxy_url(state, best_thumb(&album.cover)),
     }
 }
 
-fn map_playlist(pl: &MusicPlaylistItem) -> PluginPlaylist {
+fn map_playlist(state: &AppState, pl: &MusicPlaylistItem) -> PluginPlaylist {
     PluginPlaylist {
         remote_id: pl.id.clone(),
         title: pl.name.clone(),
         track_count: pl.track_count.and_then(|n| u32::try_from(n).ok()),
-        artwork_url: best_thumb(&pl.thumbnail),
+        artwork_url: artwork_proxy_url(state, best_thumb(&pl.thumbnail)),
     }
 }
 
-fn map_artist_item(artist: &ArtistItem) -> PluginArtist {
+fn map_artist_item(state: &AppState, artist: &ArtistItem) -> PluginArtist {
     PluginArtist {
         remote_id: artist.id.clone(),
         name: artist.name.clone(),
-        artwork_url: best_thumb(&artist.avatar),
+        artwork_url: artwork_proxy_url(state, best_thumb(&artist.avatar)),
         subscriber_count: artist.subscriber_count,
     }
 }
 
-fn map_music_item(item: &MusicItem) -> Option<PluginSearchItem> {
-    match item {
-        MusicItem::Track(track) => Some(PluginSearchItem::Track(map_track(track, ""))),
-        MusicItem::Album(album) => Some(PluginSearchItem::Album(map_album(album))),
-        MusicItem::Playlist(pl) => Some(PluginSearchItem::Playlist(map_playlist(pl))),
-        MusicItem::Artist(artist) => Some(PluginSearchItem::Artist(map_artist_item(artist))),
-        _ => None,
+fn track_item_needs_details(track: &TrackItem) -> bool {
+    track.duration.unwrap_or(0) == 0
+        || track.artists.is_empty()
+        || track.cover.is_empty()
+        || track
+            .album
+            .as_ref()
+            .is_none_or(|album| album.name.trim().is_empty())
+}
+
+fn track_details_cache_get(state: &AppState, id: &str) -> Option<Option<TrackItem>> {
+    let mut cache = state.track_details_cache.lock().unwrap();
+    let entry = cache.get(id)?;
+    let ttl = if entry.track.is_some() {
+        TRACK_DETAILS_TTL
+    } else {
+        TRACK_DETAILS_NEGATIVE_TTL
+    };
+    if entry.at.elapsed() > ttl {
+        cache.remove(id);
+        return None;
     }
+    Some(entry.track.clone())
+}
+
+fn track_details_cache_put(state: &AppState, id: &str, track: Option<TrackItem>) {
+    let mut cache = state.track_details_cache.lock().unwrap();
+    let now = Instant::now();
+    cache.retain(|_, entry| {
+        let ttl = if entry.track.is_some() {
+            TRACK_DETAILS_TTL
+        } else {
+            TRACK_DETAILS_NEGATIVE_TTL
+        };
+        now.duration_since(entry.at) <= ttl
+    });
+    if cache.len() >= TRACK_DETAILS_CACHE_CAP && !cache.contains_key(id) {
+        if let Some(victim) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.at)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&victim);
+        }
+    }
+    cache.insert(id.to_string(), CachedTrackDetails { track, at: now });
+}
+
+async fn fetch_track_details_cached(state: &AppState, id: &str) -> Option<TrackItem> {
+    if let Some(cached) = track_details_cache_get(state, id) {
+        return cached;
+    }
+    let fetched = tokio::time::timeout(TRACK_DETAILS_TIMEOUT, state.rp.query().music_details(id))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|details| details.track);
+    track_details_cache_put(state, id, fetched.clone());
+    fetched
+}
+
+fn merge_track_details(mut details: TrackItem, fallback: TrackItem) -> TrackItem {
+    if details.name.trim().is_empty() {
+        details.name = fallback.name;
+    }
+    if details.duration.is_none() {
+        details.duration = fallback.duration;
+    }
+    if details.cover.is_empty() {
+        details.cover = fallback.cover;
+    }
+    if details.artists.is_empty() {
+        details.artists = fallback.artists;
+    }
+    if details
+        .album
+        .as_ref()
+        .is_none_or(|album| album.name.trim().is_empty())
+    {
+        details.album = fallback.album;
+    }
+    details
+}
+
+async fn enrich_track_items(
+    state: &Arc<AppState>,
+    items: Vec<TrackItem>,
+    fallback_album: &str,
+) -> Vec<PluginTrack> {
+    let fallback_album = fallback_album.to_string();
+    let mut rows = stream::iter(items.into_iter().enumerate().map(|(index, item)| {
+        let state = Arc::clone(state);
+        let fallback_album = fallback_album.clone();
+        async move {
+            let resolved = if track_item_needs_details(&item) {
+                match fetch_track_details_cached(&state, &item.id).await {
+                    Some(details) => merge_track_details(details, item.clone()),
+                    None => item.clone(),
+                }
+            } else {
+                item.clone()
+            };
+            (index, map_track(&state, &resolved, &fallback_album))
+        }
+    }))
+    .buffer_unordered(TRACK_DETAILS_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    rows.sort_by_key(|(index, _)| *index);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+async fn enrich_video_items(state: &Arc<AppState>, videos: Vec<VideoItem>) -> Vec<PluginTrack> {
+    let mut rows = stream::iter(videos.into_iter().enumerate().map(|(index, video)| {
+        let state = Arc::clone(state);
+        async move {
+            let fallback = map_video(&state, &video);
+            let row = match fetch_track_details_cached(&state, &video.id).await {
+                Some(details) => {
+                    let mut rich = map_track(&state, &details, "");
+                    if details.name.trim().is_empty() {
+                        rich.title = fallback.title.clone();
+                    }
+                    if details.artists.is_empty() {
+                        rich.artists = fallback.artists.clone();
+                    }
+                    if rich.duration_ms == 0 {
+                        rich.duration_ms = fallback.duration_ms;
+                    }
+                    if rich.artwork_url.is_none() {
+                        rich.artwork_url = fallback.artwork_url.clone();
+                    }
+                    rich
+                }
+                None => fallback,
+            };
+            (index, row)
+        }
+    }))
+    .buffer_unordered(TRACK_DETAILS_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    rows.sort_by_key(|(index, _)| *index);
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 fn sanitize_remote_id(raw: &str) -> Option<&str> {
@@ -699,6 +1037,74 @@ async fn music_artist_with_session(state: &AppState, id: &str) -> Result<MusicAr
         .map_err(ApiError::bad_gateway)
 }
 
+fn canonical_search_kind(raw: &str) -> Option<&'static str> {
+    match raw {
+        "" | "track" | "tracks" => Some("track"),
+        "video" | "videos" => Some("video"),
+        "album" | "albums" => Some("album"),
+        "artist" | "artists" => Some("artist"),
+        "playlist" | "playlists" => Some("playlist"),
+        "community_playlist" | "community_playlists" => Some("playlist-community"),
+        "main" | "all" => Some("all"),
+        _ => None,
+    }
+}
+
+fn normalized_cache_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn search_cache_get(state: &AppState, key: &str) -> Option<PluginSearchResult> {
+    let mut cache = state.search_cache.lock().unwrap();
+    let now = Instant::now();
+    cache.retain(|_, entry| now.duration_since(entry.at) <= SEARCH_CACHE_TTL);
+    cache.get(key).map(|entry| entry.result.clone())
+}
+
+fn search_cache_put(state: &AppState, key: String, result: &PluginSearchResult) {
+    let mut cache = state.search_cache.lock().unwrap();
+    let now = Instant::now();
+    cache.retain(|_, entry| now.duration_since(entry.at) <= SEARCH_CACHE_TTL);
+    if cache.len() >= SEARCH_CACHE_CAP && !cache.contains_key(&key) {
+        if let Some(victim) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.at)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&victim);
+        }
+    }
+    cache.insert(
+        key,
+        CachedSearch {
+            result: result.clone(),
+            at: now,
+        },
+    );
+}
+
+fn home_cache_get(state: &AppState) -> Option<PluginHomeFeed> {
+    let mut cache = state.home_cache.lock().unwrap();
+    if let Some(entry) = cache.as_ref() {
+        if entry.at.elapsed() <= HOME_CACHE_TTL {
+            return Some(entry.feed.clone());
+        }
+    }
+    *cache = None;
+    None
+}
+
+fn home_cache_put(state: &AppState, feed: &PluginHomeFeed) {
+    *state.home_cache.lock().unwrap() = Some(CachedHome {
+        feed: feed.clone(),
+        at: Instant::now(),
+    });
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -716,6 +1122,9 @@ async fn home(
     headers: HeaderMap,
 ) -> Result<Json<PluginHomeFeed>, ApiError> {
     check_auth(&state, &headers)?;
+    if let Some(feed) = home_cache_get(&state) {
+        return Ok(Json(feed));
+    }
     let rp = state.rp.clone();
     let (charts_query, albums_query, videos_query) = (rp.query(), rp.query(), rp.query());
     let (charts, new_albums, new_videos) = tokio::join!(
@@ -729,29 +1138,31 @@ async fn home(
     match charts {
         Ok(charts) => {
             if !charts.top_tracks.is_empty() {
+                let rows = enrich_track_items(
+                    &state,
+                    charts.top_tracks.iter().take(12).cloned().collect(),
+                    "",
+                )
+                .await;
                 shelves.push(PluginHomeShelf {
                     id: "charts-top".into(),
                     title: "Éxitos ahora".into(),
                     subtitle: "Lo más escuchado en YouTube Music".into(),
-                    items: charts
-                        .top_tracks
-                        .iter()
-                        .take(12)
-                        .map(|t| PluginSearchItem::Track(map_track(t, "")))
-                        .collect(),
+                    items: rows.into_iter().map(PluginSearchItem::Track).collect(),
                 });
             }
             if !charts.trending_tracks.is_empty() {
+                let rows = enrich_track_items(
+                    &state,
+                    charts.trending_tracks.iter().take(12).cloned().collect(),
+                    "",
+                )
+                .await;
                 shelves.push(PluginHomeShelf {
                     id: "charts-trending".into(),
                     title: "Tendencias".into(),
                     subtitle: "Lo que está sonando esta semana".into(),
-                    items: charts
-                        .trending_tracks
-                        .iter()
-                        .take(12)
-                        .map(|t| PluginSearchItem::Track(map_track(t, "")))
-                        .collect(),
+                    items: rows.into_iter().map(PluginSearchItem::Track).collect(),
                 });
             }
             if !charts.artists.is_empty() {
@@ -763,7 +1174,7 @@ async fn home(
                         .artists
                         .iter()
                         .take(12)
-                        .map(|a| PluginSearchItem::Artist(map_artist_item(a)))
+                        .map(|a| PluginSearchItem::Artist(map_artist_item(&state, a)))
                         .collect(),
                 });
             }
@@ -776,7 +1187,7 @@ async fn home(
                         .playlists
                         .iter()
                         .take(12)
-                        .map(|p| PluginSearchItem::Playlist(map_playlist(p)))
+                        .map(|p| PluginSearchItem::Playlist(map_playlist(&state, p)))
                         .collect(),
                 });
             }
@@ -792,7 +1203,7 @@ async fn home(
             items: albums
                 .iter()
                 .take(12)
-                .map(|a| PluginSearchItem::Album(map_album(a)))
+                .map(|a| PluginSearchItem::Album(map_album(&state, a)))
                 .collect(),
         }),
         Ok(_) => {}
@@ -802,16 +1213,16 @@ async fn home(
     };
 
     match new_videos {
-        Ok(videos) if !videos.is_empty() => shelves.push(PluginHomeShelf {
-            id: "new-videos".into(),
-            title: "Nuevos videos".into(),
-            subtitle: "Estrenos musicales".into(),
-            items: videos
-                .iter()
-                .take(12)
-                .map(|t| PluginSearchItem::Track(map_track(t, "")))
-                .collect(),
-        }),
+        Ok(videos) if !videos.is_empty() => {
+            let rows =
+                enrich_track_items(&state, videos.iter().take(12).cloned().collect(), "").await;
+            shelves.push(PluginHomeShelf {
+                id: "new-videos".into(),
+                title: "Nuevos videos".into(),
+                subtitle: "Estrenos musicales".into(),
+                items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+            });
+        }
         Ok(_) => {}
         Err(err) => {
             first_error.get_or_insert(err.to_string());
@@ -835,23 +1246,20 @@ async fn home(
                         .items
                         .iter()
                         .take(12)
-                        .map(|artist| PluginSearchItem::Artist(map_artist_item(artist)))
+                        .map(|artist| PluginSearchItem::Artist(map_artist_item(&state, artist)))
                         .collect(),
                 });
             }
         }
         if let Ok(feed) = subscription_feed {
             if !feed.items.is_empty() {
+                let rows =
+                    enrich_video_items(&state, feed.items.iter().take(12).cloned().collect()).await;
                 shelves.push(PluginHomeShelf {
                     id: "user-subscriptions".into(),
                     title: "Suscripciones".into(),
                     subtitle: "Novedades de tus canales".into(),
-                    items: feed
-                        .items
-                        .iter()
-                        .take(12)
-                        .map(|video| PluginSearchItem::Track(map_video(video)))
-                        .collect(),
+                    items: rows.into_iter().map(PluginSearchItem::Track).collect(),
                 });
             }
         }
@@ -862,7 +1270,9 @@ async fn home(
             return Err(ApiError::bad_gateway(message));
         }
     }
-    Ok(Json(PluginHomeFeed { shelves }))
+    let feed = PluginHomeFeed { shelves };
+    home_cache_put(&state, &feed);
+    Ok(Json(feed))
 }
 
 async fn search(
@@ -882,16 +1292,23 @@ async fn search(
         return Err(ApiError::bad_request("Search query too long"));
     }
 
-    let kind = params.kind.trim().to_ascii_lowercase();
-    let kind = if kind.is_empty() {
+    let requested_kind = params.kind.trim().to_ascii_lowercase();
+    let requested_kind = if requested_kind.is_empty() {
         "track".to_string()
     } else {
-        kind
+        requested_kind
     };
+    let kind = canonical_search_kind(&requested_kind).ok_or_else(|| {
+        ApiError::bad_request(format!("Unsupported search kind '{requested_kind}'"))
+    })?;
     let page = params.page;
+    let cache_key = format!("{kind}\x1f{}\x1f{page}", normalized_cache_query(&query));
+    if let Some(cached) = search_cache_get(&state, &cache_key) {
+        return Ok(Json(cached));
+    }
 
-    let (items, next_page) = match kind.as_str() {
-        "track" | "tracks" => {
+    let (items, next_page) = match kind {
+        "track" => {
             let key = format!("search:track:{query}");
             let rp = state.rp.clone();
             let qs = query.clone();
@@ -907,15 +1324,13 @@ async fn search(
                     }
                 })
                 .await?;
+            let rows = enrich_track_items(&state, items, "").await;
             (
-                items
-                    .iter()
-                    .map(|t| PluginSearchItem::Track(map_track(t, "")))
-                    .collect(),
+                rows.into_iter().map(PluginSearchItem::Track).collect(),
                 next,
             )
         }
-        "video" | "videos" => {
+        "video" => {
             let key = format!("search:video:{query}");
             let rp = state.rp.clone();
             let qs = query.clone();
@@ -931,15 +1346,13 @@ async fn search(
                     }
                 })
                 .await?;
+            let rows = enrich_track_items(&state, items, "").await;
             (
-                items
-                    .iter()
-                    .map(|t| PluginSearchItem::Track(map_track(t, "")))
-                    .collect(),
+                rows.into_iter().map(PluginSearchItem::Track).collect(),
                 next,
             )
         }
-        "album" | "albums" => {
+        "album" => {
             let key = format!("search:album:{query}");
             let rp = state.rp.clone();
             let qs = query.clone();
@@ -958,13 +1371,13 @@ async fn search(
             (
                 items
                     .iter()
-                    .map(|a| PluginSearchItem::Album(map_album(a)))
+                    .map(|a| PluginSearchItem::Album(map_album(&state, a)))
                     .collect(),
                 next,
             )
         }
-        "playlist" | "playlists" | "community_playlist" | "community_playlists" => {
-            let community = kind.starts_with("community");
+        "playlist" | "playlist-community" => {
+            let community = kind == "playlist-community";
             let key = format!("search:playlist:{community}:{query}");
             let rp = state.rp.clone();
             let qs = query.clone();
@@ -983,12 +1396,12 @@ async fn search(
             (
                 items
                     .iter()
-                    .map(|p| PluginSearchItem::Playlist(map_playlist(p)))
+                    .map(|p| PluginSearchItem::Playlist(map_playlist(&state, p)))
                     .collect(),
                 next,
             )
         }
-        "artist" | "artists" => {
+        "artist" => {
             let key = format!("search:artist:{query}");
             let rp = state.rp.clone();
             let qs = query.clone();
@@ -1007,37 +1420,198 @@ async fn search(
             (
                 items
                     .iter()
-                    .map(|a| PluginSearchItem::Artist(map_artist_item(a)))
+                    .map(|a| PluginSearchItem::Artist(map_artist_item(&state, a)))
                     .collect(),
                 next,
             )
         }
-        "main" | "all" => {
-            let key = format!("search:main:{query}");
-            let rp = state.rp.clone();
-            let qs = query.clone();
-            let (items, next) =
-                paginated_page::<MusicItem, _, _>(&state, key, page, false, move || {
-                    let rp = rp.clone();
-                    async move {
-                        rp.query()
-                            .music_search_main(qs.as_str())
-                            .await
-                            .map(|res| res.items)
-                            .map_err(|e| e.to_string())
-                    }
-                })
-                .await?;
-            (items.iter().filter_map(map_music_item).collect(), next)
+        "all" => {
+            let combined = combined_search(&state, &query, page).await?;
+            (combined.items, combined.next_page)
         }
-        other => {
-            return Err(ApiError::bad_request(format!(
-                "Unsupported search kind '{other}'"
-            )));
-        }
+        _ => unreachable!("canonical_search_kind returned an unknown kind"),
     };
 
-    Ok(Json(PluginSearchResult { items, next_page }))
+    let result = PluginSearchResult {
+        items: dedupe_search_items(items),
+        next_page,
+    };
+    search_cache_put(&state, cache_key, &result);
+    Ok(Json(result))
+}
+
+fn dedupe_search_items(items: Vec<PluginSearchItem>) -> Vec<PluginSearchItem> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let (kind, remote_id) = match &item {
+            PluginSearchItem::Track(track) => ("track", track.remote_id.as_str()),
+            PluginSearchItem::Album(album) => ("album", album.remote_id.as_str()),
+            PluginSearchItem::Playlist(playlist) => ("playlist", playlist.remote_id.as_str()),
+            PluginSearchItem::Artist(artist) => ("artist", artist.remote_id.as_str()),
+        };
+        if seen.insert((kind, remote_id.to_string())) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+async fn combined_search(
+    state: &Arc<AppState>,
+    query: &str,
+    page: u32,
+) -> Result<PluginSearchResult, ApiError> {
+    let rp = state.rp.clone();
+    let query = query.to_string();
+
+    let tracks_future = {
+        let rp = rp.clone();
+        let qs = query.clone();
+        paginated_page::<TrackItem, _, _>(
+            state,
+            format!("search:track:{query}"),
+            page,
+            false,
+            move || {
+                let rp = rp.clone();
+                async move {
+                    rp.query()
+                        .music_search_tracks(qs.as_str())
+                        .await
+                        .map(|res| res.items)
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )
+    };
+    let albums_future = {
+        let rp = rp.clone();
+        let qs = query.clone();
+        paginated_page::<AlbumItem, _, _>(
+            state,
+            format!("search:album:{query}"),
+            page,
+            false,
+            move || {
+                let rp = rp.clone();
+                async move {
+                    rp.query()
+                        .music_search_albums(qs.as_str())
+                        .await
+                        .map(|res| res.items)
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )
+    };
+    let artists_future = {
+        let rp = rp.clone();
+        let qs = query.clone();
+        paginated_page::<ArtistItem, _, _>(
+            state,
+            format!("search:artist:{query}"),
+            page,
+            false,
+            move || {
+                let rp = rp.clone();
+                async move {
+                    rp.query()
+                        .music_search_artists(qs.as_str())
+                        .await
+                        .map(|res| res.items)
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )
+    };
+    let playlists_future = {
+        let qs = query.clone();
+        paginated_page::<MusicPlaylistItem, _, _>(
+            state,
+            format!("search:playlist:false:{query}"),
+            page,
+            false,
+            move || {
+                let rp = rp.clone();
+                async move {
+                    rp.query()
+                        .music_search_playlists(qs.as_str(), false)
+                        .await
+                        .map(|res| res.items)
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )
+    };
+
+    let (tracks, albums, artists, playlists) = tokio::join!(
+        tracks_future,
+        albums_future,
+        artists_future,
+        playlists_future
+    );
+
+    let mut items = Vec::new();
+    let mut next_page: Option<u32> = None;
+    let mut first_error: Option<ApiError> = None;
+    let mut succeeded = 0usize;
+
+    macro_rules! collect {
+        ($result:expr, $convert:expr) => {
+            match $result {
+                Ok((rows, next)) => {
+                    succeeded += 1;
+                    if let Some(next) = next {
+                        next_page = Some(next_page.map_or(next, |current| current.max(next)));
+                    }
+                    for row in rows {
+                        items.push($convert(row));
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        };
+    }
+
+    match tracks {
+        Ok((rows, next)) => {
+            succeeded += 1;
+            if let Some(next) = next {
+                next_page = Some(next_page.map_or(next, |current| current.max(next)));
+            }
+            let mapped = enrich_track_items(state, rows, "").await;
+            items.extend(mapped.into_iter().map(PluginSearchItem::Track));
+        }
+        Err(error) => {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    collect!(albums, |album| PluginSearchItem::Album(map_album(
+        state, &album
+    )));
+    collect!(artists, |artist| PluginSearchItem::Artist(map_artist_item(
+        state, &artist
+    )));
+    collect!(playlists, |playlist| PluginSearchItem::Playlist(
+        map_playlist(state, &playlist)
+    ));
+
+    if succeeded == 0 {
+        return Err(first_error
+            .unwrap_or_else(|| ApiError::bad_gateway("No search provider page succeeded")));
+    }
+
+    Ok(PluginSearchResult {
+        items: dedupe_search_items(items),
+        next_page,
+    })
 }
 
 async fn get_album(
@@ -1054,13 +1628,9 @@ async fn get_album(
         title: album.name.clone(),
         artists: album.artists.iter().map(|a| a.name.clone()).collect(),
         year: album.year.map(u32::from),
-        artwork_url: best_thumb(&album.cover),
+        artwork_url: artwork_proxy_url(&state, best_thumb(&album.cover)),
     };
-    let tracks = album
-        .tracks
-        .iter()
-        .map(|t| map_track(t, &album.name))
-        .collect();
+    let tracks = enrich_track_items(&state, album.tracks.clone(), &album.name).await;
 
     Ok(Json(PluginAlbumDetail {
         album: album_meta,
@@ -1081,7 +1651,7 @@ async fn get_playlist(
         remote_id: playlist.id.clone(),
         title: playlist.name.clone(),
         track_count: playlist.track_count.and_then(|n| u32::try_from(n).ok()),
-        artwork_url: best_thumb(&playlist.thumbnail),
+        artwork_url: artwork_proxy_url(&state, best_thumb(&playlist.thumbnail)),
     };
 
     let mut tracks = playlist.tracks.items;
@@ -1122,11 +1692,7 @@ async fn get_playlist(
         }
     }
 
-    let playlist_title = playlist_meta.title.clone();
-    let mapped = tracks
-        .iter()
-        .map(|t| map_track(t, &playlist_title))
-        .collect();
+    let mapped = enrich_track_items(&state, tracks, "").await;
 
     Ok(Json(PluginPlaylistDetail {
         playlist: playlist_meta,
@@ -1147,13 +1713,21 @@ async fn get_artist(
     let artist_meta = PluginArtist {
         remote_id: artist.id.clone(),
         name: artist.name.clone(),
-        artwork_url: best_thumb(&artist.header_image),
+        artwork_url: artwork_proxy_url(&state, best_thumb(&artist.header_image)),
         subscriber_count: artist.subscriber_count,
     };
-    let tracks: Vec<PluginTrack> = artist.tracks.iter().map(|t| map_track(t, "")).collect();
-    let albums: Vec<PluginAlbum> = artist.albums.iter().map(map_album).collect();
-    let playlists: Vec<PluginPlaylist> = artist.playlists.iter().map(map_playlist).collect();
-    let similar: Vec<PluginArtist> = artist.similar_artists.iter().map(map_artist_item).collect();
+    let tracks = enrich_track_items(&state, artist.tracks.clone(), "").await;
+    let albums: Vec<PluginAlbum> = artist.albums.iter().map(|a| map_album(&state, a)).collect();
+    let playlists: Vec<PluginPlaylist> = artist
+        .playlists
+        .iter()
+        .map(|p| map_playlist(&state, p))
+        .collect();
+    let similar: Vec<PluginArtist> = artist
+        .similar_artists
+        .iter()
+        .map(|a| map_artist_item(&state, a))
+        .collect();
 
     Ok(Json(json!({
         "artist": artist_meta,
@@ -1242,8 +1816,9 @@ async fn get_radio(
         }
     };
 
+    let rows = enrich_track_items(&state, tracks, "").await;
     Ok(Json(PluginTracksPage {
-        tracks: tracks.iter().map(|t| map_track(t, "")).collect(),
+        tracks: rows,
         next_page,
     }))
 }
@@ -1267,12 +1842,16 @@ async fn get_related(
         .music_related(related_id.as_str())
         .await
         .map_err(ApiError::bad_gateway)?;
+    let (tracks, other_versions) = tokio::join!(
+        enrich_track_items(&state, related.tracks.clone(), ""),
+        enrich_track_items(&state, related.other_versions.clone(), ""),
+    );
     Ok(Json(json!({
-        "tracks": related.tracks.iter().map(|t| map_track(t, "")).collect::<Vec<_>>(),
-        "otherVersions": related.other_versions.iter().map(|t| map_track(t, "")).collect::<Vec<_>>(),
-        "albums": related.albums.iter().map(map_album).collect::<Vec<_>>(),
-        "artists": related.artists.iter().map(map_artist_item).collect::<Vec<_>>(),
-        "playlists": related.playlists.iter().map(map_playlist).collect::<Vec<_>>(),
+        "tracks": tracks,
+        "otherVersions": other_versions,
+        "albums": related.albums.iter().map(|a| map_album(&state, a)).collect::<Vec<_>>(),
+        "artists": related.artists.iter().map(|a| map_artist_item(&state, a)).collect::<Vec<_>>(),
+        "playlists": related.playlists.iter().map(|p| map_playlist(&state, p)).collect::<Vec<_>>(),
     })))
 }
 
@@ -1331,7 +1910,7 @@ async fn user_playlists(
     )
     .await?;
     Ok(Json(PluginPlaylistsPage {
-        playlists: items.iter().map(map_playlist).collect(),
+        playlists: items.iter().map(|p| map_playlist(&state, p)).collect(),
         next_page,
     }))
 }
@@ -1366,8 +1945,9 @@ async fn user_likes(
         },
     )
     .await?;
+    let rows = enrich_track_items(&state, items, "").await;
     Ok(Json(PluginTracksPage {
-        tracks: items.iter().map(|t| map_track(t, "")).collect(),
+        tracks: rows,
         next_page,
     }))
 }
@@ -1419,9 +1999,10 @@ async fn user_subscriptions(
             },
         ),
     )?;
+    let rows = enrich_video_items(&state, tracks).await;
     Ok(Json(PluginSubscriptionsPage {
-        artists: artists.iter().map(map_artist_item).collect(),
-        tracks: tracks.iter().map(map_video).collect(),
+        artists: artists.iter().map(|a| map_artist_item(&state, a)).collect(),
+        tracks: rows,
         next_page: tracks_next.or(artists_next),
     }))
 }
@@ -1506,7 +2087,6 @@ impl ProxyTrack {
             secondary: AsyncRwLock::new(None),
             primary_resolve: AsyncMutex::new(()),
             secondary_resolve: AsyncMutex::new(()),
-            secondary_spawned: AtomicBool::new(false),
             cache: AsyncMutex::new(PrefixCache::default()),
             prefix_fill: AsyncMutex::new(()),
         }
@@ -1532,13 +2112,12 @@ impl ProxyTrack {
         if let Some(ready) = self.ready_primary().await {
             return Ok(ready);
         }
-        let (upstream, meta) = resolve_via_rustypipe(state, &self.remote_id, None).await?;
+        let (upstream, meta) = resolve_primary_with_fallback(state, &self.remote_id, None).await?;
         if let Some(itag) = upstream.itag {
             self.desired_itag.store(itag, Ordering::Release);
         }
         *self.primary.write().await = Some(upstream.clone());
         *self.meta.write().await = Some(meta.clone());
-        self.spawn_secondary(Arc::clone(state));
         Ok((upstream, meta))
     }
 
@@ -1554,7 +2133,8 @@ impl ProxyTrack {
             }
         }
         let wanted = Some(self.desired_itag.load(Ordering::Acquire));
-        let (upstream, meta) = resolve_via_rustypipe(state, &self.remote_id, wanted).await?;
+        let (upstream, meta) =
+            resolve_primary_with_fallback(state, &self.remote_id, wanted).await?;
         *self.primary.write().await = Some(upstream.clone());
         if self.meta.read().await.is_none() {
             *self.meta.write().await = Some(meta);
@@ -1581,7 +2161,9 @@ impl ProxyTrack {
             .yt_dlp_bin
             .as_ref()
             .ok_or_else(|| "yt-dlp no está disponible para rangos completos".to_string())?;
-        let (upstream, meta) = resolve_secondary_checked(state, yt_dlp_bin, self).await?;
+        let wanted = self.desired_itag.load(Ordering::Acquire);
+        let (upstream, meta) =
+            resolve_via_yt_dlp(state, yt_dlp_bin, &self.remote_id, wanted).await?;
         *self.secondary.write().await = Some(upstream.clone());
         if self.meta.read().await.is_none() {
             *self.meta.write().await = Some(meta);
@@ -1604,61 +2186,333 @@ impl ProxyTrack {
             .yt_dlp_bin
             .as_ref()
             .ok_or_else(|| "yt-dlp no está disponible para rangos completos".to_string())?;
-        let (upstream, meta) = resolve_secondary_checked(state, yt_dlp_bin, self).await?;
+        let wanted = self.desired_itag.load(Ordering::Acquire);
+        let (upstream, meta) =
+            resolve_via_yt_dlp(state, yt_dlp_bin, &self.remote_id, wanted).await?;
         *self.secondary.write().await = Some(upstream.clone());
         if self.meta.read().await.is_none() {
             *self.meta.write().await = Some(meta);
         }
         Ok(upstream)
     }
+}
 
-    fn spawn_secondary(self: &Arc<Self>, state: Arc<AppState>) {
-        if state.yt_dlp_bin.is_none() || self.secondary_spawned.swap(true, Ordering::AcqRel) {
-            return;
+fn parse_youtube_visitor_data(html: &str) -> Option<String> {
+    const MARKER: &str = "\"VISITOR_DATA\":";
+    let marker_at = html.find(MARKER)? + MARKER.len();
+    let rest = html[marker_at..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut escaped = false;
+    let mut closing = None;
+    for (index, character) in rest.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
         }
-        let track = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(err) = track.ensure_secondary(&state).await {
-                track.secondary_spawned.store(false, Ordering::Release);
-                eprintln!(
-                    "audio[{}]: background yt-dlp resolution failed: {err}",
-                    track.remote_id
-                );
-            }
-        });
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        if character == '"' {
+            closing = Some(index);
+            break;
+        }
+    }
+    let decoded: String = serde_json::from_str(&rest[..=closing?]).ok()?;
+    (!decoded.is_empty() && decoded.len() <= 4096 && !decoded.chars().any(char::is_control))
+        .then_some(decoded)
+}
+
+async fn visionos_visitor_data(state: &AppState) -> Result<String, String> {
+    let mut cached = state.visitor.lock().await;
+    if let Some(entry) = cached.as_ref() {
+        if entry.at.elapsed() < VISIONOS_VISITOR_TTL && !entry.value.is_empty() {
+            return Ok(entry.value.clone());
+        }
+    }
+    let response = state
+        .http
+        .get(YOUTUBE_HOME_URL)
+        .header(header::USER_AGENT, NAVIGATION_USER_AGENT)
+        .header(
+            header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .send()
+        .await
+        .map_err(|err| format!("No se pudo obtener visitorData de YouTube: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "YouTube rechazó la consola web ({})",
+            status.as_u16()
+        ));
+    }
+    let html = response
+        .text()
+        .await
+        .map_err(|err| format!("No se pudo leer la consola web de YouTube: {err}"))?;
+    let value = parse_youtube_visitor_data(&html)
+        .ok_or_else(|| "YouTube no incluyó visitorData en la consola web".to_string())?;
+    *cached = Some(CachedVisitor {
+        value: value.clone(),
+        at: Instant::now(),
+    });
+    Ok(value)
+}
+
+fn valid_visionos_audio_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port().is_some_and(|port| port != 443)
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    (host == "googlevideo.com" || host.ends_with(".googlevideo.com")).then_some(url)
+}
+
+fn parse_u64ish(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
     }
 }
 
-async fn resolve_secondary_checked(
-    state: &AppState,
-    yt_dlp_bin: &Path,
-    track: &ProxyTrack,
-) -> Result<(UpstreamStream, AudioMeta), String> {
-    let wanted = track.desired_itag.load(Ordering::Acquire);
-    let mut last_error = String::new();
-    for attempt in 1..=2 {
-        let (upstream, meta) =
-            resolve_via_yt_dlp(state, yt_dlp_bin, &track.remote_id, wanted).await?;
-        if meta.total_len > AUDIO_PREFIX_LIMIT {
-            let probe_end = AUDIO_PREFIX_LIMIT
-                .saturating_add(1023)
-                .min(meta.total_len - 1);
-            if let Err(err) =
-                fetch_upstream_range(&state.http, &upstream, AUDIO_PREFIX_LIMIT, probe_end).await
-            {
-                last_error = err.to_string();
-                eprintln!(
-                    "audio[{}]: yt-dlp URL failed range verification (attempt {attempt}/2): {last_error}",
-                    track.remote_id
-                );
-                continue;
+fn visionos_expires_in_seconds(player: &Value) -> Option<u64> {
+    parse_u64ish(player.pointer("/streamingData/expiresInSeconds"))
+}
+
+fn parse_visionos_audio_format(
+    player: &Value,
+    wanted_itag: Option<u32>,
+    now: u64,
+) -> Result<VisionosAudioFormat, String> {
+    let status = player
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if status != "OK" {
+        let reason = player
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("sin detalle");
+        return Err(format!(
+            "VISIONOS no pudo reproducir el video ({status}: {reason})"
+        ));
+    }
+    let formats = player
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "VISIONOS no devolvió formatos adaptativos".to_string())?;
+    let expires_in = visionos_expires_in_seconds(player);
+    let mut candidates: Vec<VisionosAudioFormat> = Vec::new();
+    for format in formats {
+        if format
+            .get("drmTrackType")
+            .is_some_and(|value| !value.is_null())
+        {
+            continue;
+        }
+        let Some(raw_url) = format.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(url) = valid_visionos_audio_url(raw_url) else {
+            continue;
+        };
+        let mime = format
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !mime.starts_with("audio/") {
+            continue;
+        }
+        let Some(itag) = format
+            .get("itag")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            continue;
+        };
+        let total_len = parse_u64ish(format.get("contentLength"))
+            .or_else(|| parse_clen_param(url.as_str()))
+            .unwrap_or(0);
+        let bitrate = format
+            .get("bitrate")
+            .and_then(Value::as_u64)
+            .and_then(|bps| u32::try_from(bps / 1000).ok())
+            .filter(|value| *value > 0);
+        let expires_unix = parse_expire_param(url.as_str())
+            .or_else(|| expires_in.map(|seconds| now.saturating_add(seconds)))
+            .unwrap_or_else(|| now.saturating_add(1800))
+            .min(now.saturating_add(6 * 3600));
+        if expires_unix <= now.saturating_add(30) {
+            continue;
+        }
+        candidates.push(VisionosAudioFormat {
+            url: url.as_str().to_string(),
+            mime,
+            total_len,
+            bitrate,
+            itag,
+            expires_unix,
+        });
+    }
+    if candidates.is_empty() {
+        return Err("VISIONOS no ofreció audio no-DRM con URL permitida".to_string());
+    }
+    if let Some(wanted) = wanted_itag {
+        if let Some(found) = candidates.iter().find(|candidate| candidate.itag == wanted) {
+            return Ok(found.clone());
+        }
+    }
+    candidates
+        .iter()
+        .find(|candidate| candidate.itag == PREFERRED_YTDLP_ITAG)
+        .or_else(|| {
+            candidates
+                .iter()
+                .filter(|candidate| candidate.mime == "audio/mp4")
+                .max_by_key(|candidate| candidate.bitrate.unwrap_or(0))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .max_by_key(|candidate| candidate.bitrate.unwrap_or(0))
+        })
+        .cloned()
+        .ok_or_else(|| "No había formatos de audio utilizables".to_string())
+}
+
+fn visionos_player_request_body(remote_id: &str, visitor_data: &str) -> Value {
+    json!({
+        "context": {
+            "client": {
+                "clientName": VISIONOS_CLIENT_NAME,
+                "clientVersion": VISIONOS_CLIENT_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "userAgent": VISIONOS_USER_AGENT,
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "hl": "en",
+                "gl": "US",
+                "visitorData": visitor_data,
+            }
+        },
+        "videoId": remote_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    })
+}
+
+async fn fetch_visionos_player(state: &AppState, remote_id: &str) -> Result<Value, String> {
+    let visitor = visionos_visitor_data(state).await?;
+    let response = state
+        .http
+        .post(VISIONOS_PLAYER_URL)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::USER_AGENT, VISIONOS_USER_AGENT)
+        .header("X-YouTube-Client-Name", VISIONOS_CLIENT_HEADER_NAME)
+        .header("X-YouTube-Client-Version", VISIONOS_CLIENT_HEADER_VERSION)
+        .header("X-Goog-Visitor-Id", &visitor)
+        .json(&visionos_player_request_body(remote_id, &visitor))
+        .send()
+        .await
+        .map_err(|err| format!("No se pudo consultar el player VISIONOS: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            let mut cached = state.visitor.lock().await;
+            if cached.as_ref().is_some_and(|entry| entry.value == visitor) {
+                *cached = None;
             }
         }
-        return Ok((upstream, meta));
+        return Err(format!("YouTube player respondió {}", status.as_u16()));
     }
-    Err(format!(
-        "la URL completa de yt-dlp falló la verificación: {last_error}"
+    response
+        .json::<Value>()
+        .await
+        .map_err(|err| format!("El player VISIONOS devolvió JSON inválido: {err}"))
+}
+
+async fn resolve_via_visionos(
+    state: &AppState,
+    remote_id: &str,
+    wanted_itag: Option<u32>,
+) -> Result<(UpstreamStream, AudioMeta), String> {
+    let started = Instant::now();
+    let player = tokio::time::timeout(
+        VISIONOS_PLAYER_TIMEOUT,
+        fetch_visionos_player(state, remote_id),
+    )
+    .await
+    .map_err(|_| "VISIONOS agotó el tiempo resolviendo el audio".to_string())??;
+    let format = parse_visionos_audio_format(&player, wanted_itag, now_unix())?;
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), VISIONOS_USER_AGENT.to_string());
+    let total_len = if format.total_len > 0 {
+        format.total_len
+    } else {
+        probe_stream_total(&state.http, &format.url, &headers)
+            .await
+            .map_err(|err| format!("VISIONOS devolvió audio sin tamaño: {err}"))?
+    };
+    if total_len == 0 {
+        return Err("VISIONOS devolvió un stream sin tamaño conocido".to_string());
+    }
+    eprintln!(
+        "audio[{remote_id}]: VISIONOS resolved in {} ms (itag={}, total={} bytes)",
+        started.elapsed().as_millis(),
+        format.itag,
+        total_len
+    );
+    Ok((
+        UpstreamStream {
+            url: format.url,
+            headers,
+            expires_unix: format.expires_unix,
+            itag: Some(format.itag),
+        },
+        AudioMeta {
+            total_len,
+            mime: format.mime,
+            bitrate: format.bitrate,
+        },
     ))
+}
+
+async fn resolve_primary_with_fallback(
+    state: &AppState,
+    remote_id: &str,
+    wanted_itag: Option<u32>,
+) -> Result<(UpstreamStream, AudioMeta), String> {
+    match resolve_via_visionos(state, remote_id, wanted_itag).await {
+        Ok(result) => Ok(result),
+        Err(visionos_error) => {
+            eprintln!("audio[{remote_id}]: VISIONOS falló ({visionos_error}); probando RustyPipe");
+            resolve_via_rustypipe(state, remote_id, wanted_itag)
+                .await
+                .map_err(|rustypipe_error| {
+                    format!("VISIONOS: {visionos_error}; RustyPipe: {rustypipe_error}")
+                })
+        }
+    }
 }
 
 async fn fetch_ios_player(
@@ -1997,7 +2851,7 @@ async fn fetch_primary_range(
         Ok(bytes) => Ok(bytes),
         Err(err) if err.refresh => {
             eprintln!(
-                "audio[{}]: refreshing RustyPipe URL after {}",
+                "audio[{}]: refreshing primary audio URL after {}",
                 track.remote_id, err.message
             );
             let refreshed = track.refresh_primary(state, &source.url).await?;
@@ -2039,20 +2893,21 @@ async fn fetch_audio_chunk(
     end: u64,
 ) -> Result<Vec<u8>, String> {
     let desired_end = end.min(pos.saturating_add(AUDIO_CHUNK_BYTES - 1));
-    if pos < AUDIO_PREFIX_LIMIT {
-        let primary_end = desired_end.min(AUDIO_PREFIX_LIMIT - 1);
-        match fetch_primary_range(track, state, pos, primary_end).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(primary_err) => {
-                eprintln!(
-                    "audio[{}]: RustyPipe range {pos}-{primary_end} failed ({primary_err}); falling back to yt-dlp URL",
-                    track.remote_id
-                );
-                return fetch_secondary_range(track, state, pos, primary_end).await;
+    match fetch_primary_range(track, state, pos, desired_end).await {
+        Ok(bytes) => Ok(bytes),
+        Err(primary_err) => {
+            if state.yt_dlp_bin.is_none() {
+                return Err(primary_err);
             }
+            eprintln!(
+                "audio[{}]: primary range {pos}-{desired_end} failed ({primary_err}); falling back to yt-dlp URL",
+                track.remote_id
+            );
+            fetch_secondary_range(track, state, pos, desired_end)
+                .await
+                .map_err(|secondary_err| format!("{primary_err}; yt-dlp: {secondary_err}"))
         }
     }
-    fetch_secondary_range(track, state, pos, desired_end).await
 }
 
 async fn cached_audio_chunk(track: &ProxyTrack, pos: u64, end: u64) -> Option<(Bytes, u64)> {
@@ -2136,21 +2991,20 @@ async fn resolve_stream(
     }
 
     let track = audio_track_for(&state, remote_id);
-    track.spawn_secondary(Arc::clone(&state));
     let resolved_at = Instant::now();
     let meta =
         match track.ensure_primary(&state).await {
             Ok((_, meta)) => meta,
             Err(primary_err) => {
                 eprintln!(
-                "resolve[{remote_id}]: RustyPipe failed ({primary_err}); resolving yt-dlp metadata"
+                "resolve[{remote_id}]: primary failed ({primary_err}); resolving yt-dlp metadata"
             );
                 track
                     .ensure_secondary(&state)
                     .await
                     .map_err(|secondary_err| {
                         ApiError::bad_gateway(format!(
-                            "RustyPipe: {primary_err}; yt-dlp: {secondary_err}"
+                            "Resolución primaria: {primary_err}; yt-dlp: {secondary_err}"
                         ))
                     })?;
                 track.meta.read().await.clone().ok_or_else(|| {
@@ -2261,6 +3115,216 @@ async fn serve_media(
         .map_err(ApiError::bad_gateway)
 }
 
+fn safe_image_mime(raw: &str) -> Option<String> {
+    let base = raw.split(';').next()?.trim().to_ascii_lowercase();
+    let normalized = match base.as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        "image/avif" => "image/avif",
+        _ => return None,
+    };
+    Some(normalized.to_string())
+}
+
+fn artwork_paths(state: &AppState, id: &str) -> (PathBuf, PathBuf) {
+    let dir = state.cache_dir.join("artwork");
+    (
+        dir.join(format!("{id}.bin")),
+        dir.join(format!("{id}.type")),
+    )
+}
+
+fn artwork_memory_get(state: &AppState, id: &str) -> Option<CachedArtwork> {
+    let mut cache = state.artwork_memory.lock().unwrap();
+    if cache
+        .get(id)
+        .is_some_and(|entry| entry.at.elapsed() > ARTWORK_CACHE_TTL)
+    {
+        cache.remove(id);
+        return None;
+    }
+    cache.get(id).cloned()
+}
+
+fn artwork_memory_put(state: &AppState, id: &str, entry: CachedArtwork) {
+    let mut cache = state.artwork_memory.lock().unwrap();
+    let now = Instant::now();
+    cache.retain(|_, cached| now.duration_since(cached.at) <= ARTWORK_CACHE_TTL);
+    if cache.len() >= ARTWORK_MEMORY_CAP && !cache.contains_key(id) {
+        if let Some(victim) = cache
+            .iter()
+            .min_by_key(|(_, cached)| cached.at)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&victim);
+        }
+    }
+    cache.insert(id.to_string(), entry);
+}
+
+async fn artwork_disk_get(state: &AppState, id: &str) -> Option<CachedArtwork> {
+    let (bytes_path, mime_path) = artwork_paths(state, id);
+    let metadata = tokio::fs::metadata(&bytes_path).await.ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > ARTWORK_MAX_BYTES as u64 {
+        return None;
+    }
+    if metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > ARTWORK_CACHE_TTL)
+    {
+        return None;
+    }
+    let bytes = tokio::fs::read(&bytes_path).await.ok()?;
+    if bytes.is_empty() || bytes.len() > ARTWORK_MAX_BYTES {
+        return None;
+    }
+    let mime = safe_image_mime(&tokio::fs::read_to_string(&mime_path).await.ok()?)?;
+    Some(CachedArtwork {
+        bytes: Bytes::from(bytes),
+        mime,
+        at: Instant::now(),
+    })
+}
+
+async fn artwork_disk_put(state: &AppState, id: &str, entry: &CachedArtwork) {
+    let (bytes_path, mime_path) = artwork_paths(state, id);
+    let Some(dir) = bytes_path.parent() else {
+        return;
+    };
+    if tokio::fs::create_dir_all(dir).await.is_err() {
+        return;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_mime = dir.join(format!(".{id}.{}.{nonce}.type.tmp", std::process::id()));
+    let tmp_bytes = dir.join(format!(".{id}.{}.{nonce}.bin.tmp", std::process::id()));
+    let mime_ok = tokio::fs::write(&tmp_mime, &entry.mime).await.is_ok()
+        && tokio::fs::rename(&tmp_mime, &mime_path).await.is_ok();
+    if !mime_ok {
+        let _ = tokio::fs::remove_file(&tmp_mime).await;
+        return;
+    }
+    let bytes_ok = tokio::fs::write(&tmp_bytes, entry.bytes.as_ref())
+        .await
+        .is_ok()
+        && tokio::fs::rename(&tmp_bytes, &bytes_path).await.is_ok();
+    if !bytes_ok {
+        let _ = tokio::fs::remove_file(&tmp_bytes).await;
+    }
+}
+
+async fn fetch_artwork_upstream(
+    state: &AppState,
+    id: &str,
+    upstream: &str,
+) -> Result<CachedArtwork, ApiError> {
+    let url = valid_artwork_upstream(upstream)
+        .ok_or_else(|| ApiError::bad_gateway("Upstream artwork URL is not allowed"))?;
+    let request = state.http.get(url).header(
+        header::ACCEPT,
+        "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8",
+    );
+    let mut response = tokio::time::timeout(ARTWORK_FETCH_TIMEOUT, request.send())
+        .await
+        .map_err(|_| ApiError::bad_gateway(format!("Artwork fetch timed out for {id}")))?
+        .map_err(|_| ApiError::bad_gateway(format!("Artwork fetch failed for {id}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::bad_gateway(format!(
+            "Artwork upstream responded {}",
+            response.status().as_u16()
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > ARTWORK_MAX_BYTES as u64)
+    {
+        return Err(ApiError::bad_gateway("Artwork exceeds the size limit"));
+    }
+    let mime = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(safe_image_mime)
+        .ok_or_else(|| ApiError::bad_gateway("Artwork upstream returned a non-image type"))?;
+    let mut bytes = Vec::new();
+    loop {
+        let next = tokio::time::timeout(ARTWORK_FETCH_TIMEOUT, response.chunk())
+            .await
+            .map_err(|_| ApiError::bad_gateway(format!("Artwork read timed out for {id}")))?
+            .map_err(|_| ApiError::bad_gateway(format!("Artwork read failed for {id}")))?;
+        let Some(chunk) = next else {
+            break;
+        };
+        if bytes.len().saturating_add(chunk.len()) > ARTWORK_MAX_BYTES {
+            return Err(ApiError::bad_gateway("Artwork exceeds the size limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err(ApiError::bad_gateway(
+            "Artwork upstream returned an empty body",
+        ));
+    }
+    Ok(CachedArtwork {
+        bytes: Bytes::from(bytes),
+        mime,
+        at: Instant::now(),
+    })
+}
+
+fn artwork_http_response(entry: CachedArtwork) -> Result<Response, ApiError> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, entry.mime)
+        .header(header::CONTENT_LENGTH, entry.bytes.len().to_string())
+        .header(header::CACHE_CONTROL, "public, max-age=604800, immutable")
+        .body(Body::from(entry.bytes))
+        .map_err(ApiError::bad_gateway)
+}
+
+async fn serve_artwork(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    if !state.bind_addr.ip().is_loopback() {
+        check_auth(&state, &headers)?;
+    }
+    if !valid_artwork_id(&id) {
+        return Err(ApiError::bad_request("Invalid artwork id"));
+    }
+    if let Some(entry) = artwork_memory_get(&state, &id) {
+        return artwork_http_response(entry);
+    }
+    let lock = state
+        .artwork_locks
+        .lock()
+        .unwrap()
+        .entry(id.clone())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone();
+    let _guard = lock.lock().await;
+    if let Some(entry) = artwork_memory_get(&state, &id) {
+        return artwork_http_response(entry);
+    }
+    if let Some(entry) = artwork_disk_get(&state, &id).await {
+        artwork_memory_put(&state, &id, entry.clone());
+        return artwork_http_response(entry);
+    }
+    let upstream = artwork_upstream_for(&state, &id)
+        .ok_or_else(|| ApiError::not_found("Artwork not found"))?;
+    let entry = fetch_artwork_upstream(&state, &id, &upstream).await?;
+    artwork_memory_put(&state, &id, entry.clone());
+    artwork_disk_put(&state, &id, &entry).await;
+    artwork_http_response(entry)
+}
+
 async fn serve_audio(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2270,7 +3334,6 @@ async fn serve_audio(
     let remote_id =
         sanitize_remote_id(&remote_id).ok_or_else(|| ApiError::bad_request("Invalid remoteId"))?;
     let track = audio_track_for(&state, remote_id);
-    track.spawn_secondary(Arc::clone(&state));
     let meta = match track.ensure_primary(&state).await {
         Ok((_, meta)) => meta,
         Err(primary_err) => {
@@ -2279,7 +3342,7 @@ async fn serve_audio(
                 .await
                 .map_err(|secondary_err| {
                     ApiError::bad_gateway(format!(
-                        "RustyPipe: {primary_err}; yt-dlp: {secondary_err}"
+                        "Resolución primaria: {primary_err}; yt-dlp: {secondary_err}"
                     ))
                 })?;
             track.meta.read().await.clone().ok_or_else(|| {
@@ -2806,12 +3869,20 @@ async fn main() {
         bind_addr,
         audio_tracks: Mutex::new(HashMap::new()),
         page_cache: Mutex::new(HashMap::new()),
+        search_cache: Mutex::new(HashMap::new()),
+        home_cache: Mutex::new(None),
+        artwork_urls: Mutex::new(HashMap::new()),
+        artwork_memory: Mutex::new(HashMap::new()),
+        artwork_locks: Mutex::new(HashMap::new()),
+        visitor: AsyncMutex::new(None),
+        track_details_cache: Mutex::new(HashMap::new()),
     });
 
     let app = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/home", get(home))
         .route("/v1/search", get(search))
+        .route("/v1/artwork/{id}", get(serve_artwork))
         .route("/v1/streams/resolve", post(resolve_stream))
         .route("/v1/audio/{remote_id}", get(serve_audio))
         .route("/v1/media/{filename}", get(serve_media))
@@ -2934,6 +4005,102 @@ mod tests {
     }
 
     #[test]
+    fn mapping_never_invents_youtube_music_metadata() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "ytm-bridge-metadata-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = test_app_state(reqwest::Client::new(), cache_dir.clone());
+
+        let track: TrackItem = serde_json::from_value(json!({
+            "id": "track-id",
+            "name": "Tema sin album",
+            "duration": 123,
+            "cover": [],
+            "artists": [],
+            "artist_id": null,
+            "album": null,
+            "view_count": null,
+            "track_type": "video",
+            "track_nr": null,
+            "by_va": false
+        }))
+        .unwrap();
+        let mapped = map_track(&state, &track, "");
+        assert_eq!(mapped.album, "");
+        assert!(mapped.artists.is_empty());
+        assert_eq!(mapped.title, "Tema sin album");
+        assert_eq!(mapped.duration_ms, 123_000);
+
+        let rich_track: TrackItem = serde_json::from_value(json!({
+            "id": "rich-track",
+            "name": "Tema real",
+            "duration": 200,
+            "cover": [],
+            "artists": [{ "id": null, "name": "Artista real" }],
+            "artist_id": null,
+            "album": { "id": "MPREb_test", "name": "Album real" },
+            "view_count": null,
+            "track_type": "track",
+            "track_nr": 2,
+            "by_va": false
+        }))
+        .unwrap();
+        let mapped = map_track(&state, &rich_track, "");
+        assert_eq!(mapped.album, "Album real");
+        assert_eq!(mapped.artists, vec!["Artista real"]);
+
+        let video: VideoItem = serde_json::from_value(json!({
+            "id": "video-id",
+            "name": "Videoclip",
+            "duration": 95,
+            "thumbnail": [],
+            "channel": null,
+            "publish_date": null,
+            "publish_date_txt": null,
+            "view_count": null,
+            "is_live": false,
+            "is_short": false,
+            "is_upcoming": false,
+            "short_description": null
+        }))
+        .unwrap();
+        let mapped = map_video(&state, &video);
+        assert_eq!(mapped.album, "");
+        assert!(mapped.artists.is_empty());
+
+        let channel_video: VideoItem = serde_json::from_value(json!({
+            "id": "video-channel",
+            "name": "Videoclip con canal",
+            "duration": 95,
+            "thumbnail": [],
+            "channel": {
+                "id": "UC123",
+                "name": "Canal real",
+                "avatar": [],
+                "verification": "none",
+                "subscriber_count": null
+            },
+            "publish_date": null,
+            "publish_date_txt": null,
+            "view_count": null,
+            "is_live": false,
+            "is_short": false,
+            "is_upcoming": false,
+            "short_description": null
+        }))
+        .unwrap();
+        let mapped = map_video(&state, &channel_video);
+        assert_eq!(mapped.album, "");
+        assert_eq!(mapped.artists, vec!["Canal real"]);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
     fn sidecar_credential_is_created_reused_and_persisted() {
         let dir = std::env::temp_dir().join(format!(
             "ytm-bridge-credential-test-{}-{}",
@@ -3049,27 +4216,159 @@ mod tests {
             bind_addr: "127.0.0.1:47910".parse().unwrap(),
             audio_tracks: Mutex::new(HashMap::new()),
             page_cache: Mutex::new(HashMap::new()),
+            search_cache: Mutex::new(HashMap::new()),
+            home_cache: Mutex::new(None),
+            artwork_urls: Mutex::new(HashMap::new()),
+            artwork_memory: Mutex::new(HashMap::new()),
+            artwork_locks: Mutex::new(HashMap::new()),
+            visitor: AsyncMutex::new(None),
+            track_details_cache: Mutex::new(HashMap::new()),
         })
     }
 
-    #[tokio::test]
-    async fn local_proxy_serves_prefix_and_switches_to_full_range_source() {
-        let data: Arc<Vec<u8>> = Arc::new(
-            (0..(AUDIO_PREFIX_LIMIT + 600))
-                .map(|idx| (idx % 251) as u8)
-                .collect(),
+    #[test]
+    fn visitor_data_is_extracted_from_youtube_bootstrap() {
+        let html =
+            r#"<html><script>var cfg = {"VISITOR_DATA":"Cgtabc_123","X":1};</script></html>"#;
+        assert_eq!(
+            parse_youtube_visitor_data(html),
+            Some("Cgtabc_123".to_string())
         );
-        let (primary_url, primary_hits) =
-            spawn_range_server(Arc::clone(&data), Some(AUDIO_PREFIX_LIMIT - 1)).await;
-        let (secondary_url, secondary_hits) = spawn_range_server(Arc::clone(&data), None).await;
+        assert_eq!(
+            parse_youtube_visitor_data(r#"{"VISITOR_DATA":"a\"b"}"#),
+            Some("a\"b".to_string())
+        );
+        assert_eq!(parse_youtube_visitor_data("<html></html>"), None);
+        assert_eq!(parse_youtube_visitor_data(r#"{"VISITOR_DATA":""}"#), None);
+    }
+
+    #[test]
+    fn visionos_player_selects_non_drm_itag_140_and_validates_urls() {
+        let now = 1_700_000_000u64;
+        let player = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "contentLength": "999",
+                        "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=251&expire=1700003600"
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 130000,
+                        "contentLength": "4931234",
+                        "url": "https://rr2---sn-b.googlevideo.com/videoplayback?itag=140&expire=1700004000"
+                    },
+                    {
+                        "itag": 141,
+                        "drmTrackType": 1,
+                        "mimeType": "audio/mp4",
+                        "bitrate": 256000,
+                        "url": "https://rr3---sn-c.googlevideo.com/drm?expire=1700004000"
+                    },
+                    {
+                        "itag": 139,
+                        "mimeType": "audio/mp4",
+                        "bitrate": 48000,
+                        "url": "https://googlevideo.com.evil.example/audio?expire=1700004000"
+                    }
+                ]
+            }
+        });
+        let selected = parse_visionos_audio_format(&player, None, now).unwrap();
+        assert_eq!(selected.itag, 140);
+        assert_eq!(selected.mime, "audio/mp4");
+        assert_eq!(selected.total_len, 4_931_234);
+        assert_eq!(selected.bitrate, Some(130));
+        assert_eq!(selected.expires_unix, 1_700_004_000);
+
+        assert!(valid_visionos_audio_url(
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=140"
+        )
+        .is_some());
+        assert!(valid_visionos_audio_url("https://googlevideo.com.evil.example/audio").is_none());
+        assert!(valid_visionos_audio_url("http://rr1.googlevideo.com/audio").is_none());
+        assert!(valid_visionos_audio_url("https://user:pass@rr1.googlevideo.com/audio").is_none());
+    }
+
+    #[test]
+    fn visionos_player_rejects_unplayable_and_expired_formats() {
+        let now = 1_700_000_000u64;
+        let unplayable = json!({
+            "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in" },
+            "streamingData": { "adaptiveFormats": [] }
+        });
+        let err = parse_visionos_audio_format(&unplayable, None, now).unwrap_err();
+        assert!(err.contains("LOGIN_REQUIRED"));
+
+        let expired = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 140,
+                    "mimeType": "audio/mp4",
+                    "bitrate": 130000,
+                    "contentLength": "1234",
+                    "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=140&expire=1700000010"
+                }]
+            }
+        });
+        assert!(parse_visionos_audio_format(&expired, None, now).is_err());
+    }
+
+    #[tokio::test]
+    async fn artwork_registry_survives_state_recreation() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-bridge-artwork-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let state = test_app_state(
-            http,
-            std::env::temp_dir().join(format!("ytm-bridge-proxy-test-{}", std::process::id())),
+        let state = test_app_state(http.clone(), dir.clone());
+        let upstream = "https://i.ytimg.com/vi/khnokW3Mw24/hqdefault.jpg";
+        let proxy = artwork_proxy_url(&state, Some(upstream.to_string())).unwrap();
+        let id = proxy.rsplit('/').next().unwrap().to_string();
+        assert!(valid_artwork_id(&id));
+        assert_eq!(artwork_upstream_for(&state, &id).as_deref(), Some(upstream));
+
+        let recreated = test_app_state(http, dir.clone());
+        assert_eq!(
+            artwork_upstream_for(&recreated, &id).as_deref(),
+            Some(upstream)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_proxy_shares_prefix_and_streams_past_one_mib() {
+        let total_len = 1024 * 1024 + 350_000usize;
+        let data: Arc<Vec<u8>> = Arc::new((0..total_len).map(|idx| (idx % 251) as u8).collect());
+        let (primary_url, primary_hits) = spawn_range_server(Arc::clone(&data), None).await;
+        let (secondary_url, secondary_hits) = spawn_range_server(Arc::clone(&data), None).await;
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-bridge-proxy-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let state = test_app_state(http, dir.clone());
         let track = Arc::new(ProxyTrack::new("proxy-test"));
         *track.meta.write().await = Some(AudioMeta {
             total_len: data.len() as u64,
@@ -3110,7 +4409,7 @@ mod tests {
         assert_eq!(primary_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         // Serve the rest sequentially through the local proxy logic, crossing
-        // the RustyPipe 1 MiB boundary without downloading the whole track.
+        // the old RustyPipe 1 MiB boundary without using the yt-dlp fallback.
         let mut pos = 0u64;
         let mut rebuilt = Vec::new();
         while pos < data.len() as u64 {
@@ -3122,7 +4421,9 @@ mod tests {
             pos = next_pos;
         }
         assert_eq!(rebuilt, *data);
-        assert!(secondary_hits.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert_eq!(secondary_hits.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(primary_hits.load(std::sync::atomic::Ordering::Relaxed) > 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

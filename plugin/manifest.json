@@ -1,11 +1,11 @@
 {
   "id": "ytm-bridge",
   "name": "YouTube Music Bridge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "apiVersion": 1,
   "runtime": "http",
   "endpoint": "http://127.0.0.1:47910",
-  "description": "Fuente comunitaria de YouTube Music (catalogo, biblioteca, suscripciones, radio, letras y descargas) con audio nativo via proxy HTTP local Range/206 en el motor de Ciacco: RustyPipe como dependencia Cargo para el inicio y yt-dlp en segundo plano para rangos completos, sin descarga previa de la pista. Servicio externo gestionado: Ciacco verifica su SHA-256, lo instala aparte del nucleo MIT y supervisa el proceso local. Licencia GPL-3.0-or-later; no usa el conector oficial de Google.",
+  "description": "Fuente comunitaria de YouTube Music (catalogo, biblioteca, suscripciones, radio, letras y descargas) con audio nativo via proxy HTTP local Range/206 en el motor de Ciacco, portadas mediante proxy local con cache y metadatos enriquecidos sin inventar datos ausentes. RustyPipe es dependencia Cargo para el inicio y yt-dlp trabaja en segundo plano para rangos completos, sin descarga previa de la pista. Servicio externo gestionado: Ciacco verifica su SHA-256, lo instala aparte del nucleo MIT y supervisa el proceso local. Licencia GPL-3.0-or-later; no usa el conector oficial de Google.",
   "author": "dbqp01",
   "license": "GPL-3.0-or-later",
   "icon": "music",
@@ -17,12 +17,12 @@
   "service": {
     "artifacts": [
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.0/ciacco-ytm-bridge.exe",
-        "sha256": "7c303c13c42704718dd3af67d60602eaeff012341cf728d56d7ce635be255a69",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.1/ciacco-ytm-bridge.exe",
+        "sha256": "d4b0f75f556fe9c1b0409df17ed5e862875a7a81b380c5b227fd10702271add1",
         "file": "ciacco-ytm-bridge.exe"
       },
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.0/yt-dlp.exe",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.1/yt-dlp.exe",
         "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
         "file": "yt-dlp.exe"
       }
