@@ -6,7 +6,7 @@ use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +41,8 @@ const PLAYLIST_TIME_BUDGET: Duration = Duration::from_secs(10);
 const AUDIO_CHUNK_BYTES: u64 = 256 * 1024;
 const AUDIO_PREFIX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_TRACK_CACHE_CAP: usize = 8;
-const PREFERRED_YTDLP_ITAG: u32 = 140;
+const PREFERRED_AUDIO_ITAG: u32 = 251;
+const FALLBACK_AUDIO_ITAG: u32 = 140;
 const PAGE_CACHE_CAP: usize = 256;
 const PAGE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const SEARCH_CACHE_CAP: usize = 256;
@@ -52,6 +53,7 @@ const ARTWORK_MEMORY_CAP: usize = 128;
 const ARTWORK_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const ARTWORK_MAX_BYTES: usize = 8 * 1024 * 1024;
 const ARTWORK_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const ARTWORK_CACHE_VERSION: &str = "2";
 const ARTWORK_ALLOWED_HOSTS: &[&str] = &[
     "yt3.googleusercontent.com",
     "yt4.googleusercontent.com",
@@ -83,8 +85,10 @@ const TRACK_DETAILS_CONCURRENCY: usize = 6;
 struct AppState {
     rp: RustyPipe,
     bearer_token: String,
-    has_session: bool,
-    has_cookie: bool,
+    has_cookie: AtomicBool,
+    has_oauth: AtomicBool,
+    auth_generation: AtomicU64,
+    auth: Mutex<AuthRuntime>,
     yt_dlp_bin: Option<PathBuf>,
     http: reqwest::Client,
     cache_dir: PathBuf,
@@ -98,6 +102,104 @@ struct AppState {
     artwork_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     visitor: AsyncMutex<Option<CachedVisitor>>,
     track_details_cache: Mutex<HashMap<String, CachedTrackDetails>>,
+}
+
+struct AuthRuntime {
+    state: String,
+    verification_url: Option<String>,
+    user_code: Option<String>,
+    expires_in: Option<u32>,
+    error: Option<String>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl AuthRuntime {
+    fn idle() -> Self {
+        Self {
+            state: "idle".to_string(),
+            verification_url: None,
+            user_code: None,
+            expires_in: None,
+            error: None,
+            task: None,
+        }
+    }
+
+    fn connected() -> Self {
+        Self {
+            state: "connected".to_string(),
+            ..Self::idle()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthStatus {
+    authenticated: bool,
+    library_import_available: bool,
+    method: Option<String>,
+    state: String,
+    verification_url: Option<String>,
+    user_code: Option<String>,
+    expires_in: Option<u32>,
+    error: Option<String>,
+}
+
+impl AppState {
+    fn has_cookie(&self) -> bool {
+        self.has_cookie.load(Ordering::Acquire)
+    }
+
+    fn has_session(&self) -> bool {
+        self.has_cookie() || self.has_oauth.load(Ordering::Acquire)
+    }
+
+    fn auth_status(&self) -> AuthStatus {
+        let runtime = self
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let oauth = self.has_oauth.load(Ordering::Acquire);
+        let cookie = self.has_cookie();
+        let authenticated = oauth || cookie;
+        AuthStatus {
+            authenticated,
+            library_import_available: cookie,
+            method: if oauth {
+                Some("oauth".to_string())
+            } else if cookie {
+                Some("cookies".to_string())
+            } else {
+                None
+            },
+            state: if authenticated {
+                "connected".to_string()
+            } else {
+                runtime.state.clone()
+            },
+            verification_url: if authenticated {
+                None
+            } else {
+                runtime.verification_url.clone()
+            },
+            user_code: if authenticated {
+                None
+            } else {
+                runtime.user_code.clone()
+            },
+            expires_in: if authenticated {
+                None
+            } else {
+                runtime.expires_in
+            },
+            error: if authenticated {
+                None
+            } else {
+                runtime.error.clone()
+            },
+        }
+    }
 }
 
 struct CachedVisitor {
@@ -453,8 +555,126 @@ fn best_thumb(thumbs: &[Thumbnail]) -> Option<String> {
     thumbs
         .iter()
         .max_by_key(|t| u64::from(t.width) * u64::from(t.height))
-        .map(|t| t.url.clone())
+        .map(|t| upgrade_cover_thumbnail_url(&t.url))
         .filter(|url| !url.is_empty())
+}
+
+fn youtube_thumbnail_video_id(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "i.ytimg.com" && host != "img.youtube.com" {
+        return None;
+    }
+    let segments: Vec<_> = url.path_segments()?.collect();
+    let (id, file) = match segments.as_slice() {
+        ["vi", id, file] | ["vi_webp", id, file] => (*id, *file),
+        _ => return None,
+    };
+    if id.len() < 6
+        || id.len() > 32
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        || !file.to_ascii_lowercase().ends_with(".jpg")
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+fn canonical_youtube_thumbnail(video_id: &str, variant: &str) -> String {
+    format!("https://i.ytimg.com/vi/{video_id}/{variant}")
+}
+
+fn push_unique_candidate(candidates: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !candidates.contains(&value) {
+        candidates.push(value);
+    }
+}
+
+/// YouTube Music returns many covers with a `=w120-h120` or `=w544-h544`
+/// resize suffix even when the CDN holds a much larger original. Signed
+/// i.ytimg video thumbnails can also be capped by their query parameters.
+/// Rewriting these URLs to their canonical high-resolution form lets the
+/// proxy cache a sharp copy for large desktop surfaces.
+fn upgrade_cover_thumbnail_url(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if let Some(video_id) = youtube_thumbnail_video_id(&url) {
+        return canonical_youtube_thumbnail(&video_id, "maxresdefault.jpg");
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if !(host.ends_with("googleusercontent.com") || host.ends_with("ggpht.com")) {
+        return raw.to_string();
+    }
+    let Some((base, tail)) = raw.rsplit_once('=') else {
+        return raw.to_string();
+    };
+    if let Some(body) = tail.strip_prefix('s') {
+        let digits = body
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>();
+        let Ok(size) = digits.parse::<u32>() else {
+            return raw.to_string();
+        };
+        if size == 0 || size >= 1080 {
+            return raw.to_string();
+        }
+        let rest = &body[digits.len()..];
+        return format!("{base}=s1080{rest}");
+    }
+    let Some((width_part, rest)) = tail.split_once("-h") else {
+        return raw.to_string();
+    };
+    let Some(width_digits) = width_part.strip_prefix('w') else {
+        return raw.to_string();
+    };
+    let height_digits = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>();
+    let suffix = &rest[height_digits.len()..];
+    let (Ok(width), Ok(height)) = (width_digits.parse::<u32>(), height_digits.parse::<u32>())
+    else {
+        return raw.to_string();
+    };
+    if width == 0 || height == 0 {
+        return raw.to_string();
+    }
+    let longest = width.max(height);
+    if longest >= 1080 {
+        return raw.to_string();
+    }
+    let factor = 1080u32.div_ceil(longest);
+    let scaled_width = width.saturating_mul(factor).min(2160);
+    let scaled_height = height.saturating_mul(factor).min(2160);
+    format!("{base}=w{scaled_width}-h{scaled_height}{suffix}")
+}
+
+fn artwork_upstream_candidates(raw: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let upgraded = upgrade_cover_thumbnail_url(raw);
+    push_unique_candidate(&mut candidates, upgraded);
+    if let Ok(url) = reqwest::Url::parse(raw) {
+        if let Some(video_id) = youtube_thumbnail_video_id(&url) {
+            for variant in [
+                "maxresdefault.jpg",
+                "hq720.jpg",
+                "sddefault.jpg",
+                "hqdefault.jpg",
+                "mqdefault.jpg",
+                "default.jpg",
+            ] {
+                push_unique_candidate(
+                    &mut candidates,
+                    canonical_youtube_thumbnail(&video_id, variant),
+                );
+            }
+        }
+    }
+    push_unique_candidate(&mut candidates, raw.trim().to_string());
+    candidates
 }
 
 fn artwork_id_for(url: &str) -> String {
@@ -552,8 +772,8 @@ fn artwork_proxy_url(state: &AppState, upstream: Option<String>) -> Option<Strin
         persist_artwork_upstream(state, &id, &canonical);
     }
     Some(format!(
-        "http://{}/v1/artwork/{id}",
-        public_host_port(state.bind_addr)
+        "http://{}/v1/artwork/{id}?v={ARTWORK_CACHE_VERSION}",
+        public_host_port(state.bind_addr),
     ))
 }
 
@@ -989,7 +1209,7 @@ async fn music_playlist_with_session(
     state: &AppState,
     id: &str,
 ) -> Result<(MusicPlaylist, bool), ApiError> {
-    if state.has_session {
+    if state.has_session() {
         if let Ok(playlist) = state.rp.query().authenticated().music_playlist(id).await {
             return Ok((playlist, true));
         }
@@ -1004,7 +1224,7 @@ async fn music_playlist_with_session(
 }
 
 async fn music_album_with_session(state: &AppState, id: &str) -> Result<MusicAlbum, ApiError> {
-    if state.has_session {
+    if state.has_session() {
         if let Ok(album) = state.rp.query().authenticated().music_album(id).await {
             return Ok(album);
         }
@@ -1018,7 +1238,7 @@ async fn music_album_with_session(state: &AppState, id: &str) -> Result<MusicAlb
 }
 
 async fn music_artist_with_session(state: &AppState, id: &str) -> Result<MusicArtist, ApiError> {
-    if state.has_session {
+    if state.has_session() {
         if let Ok(artist) = state
             .rp
             .query()
@@ -1106,6 +1326,7 @@ fn home_cache_put(state: &AppState, feed: &PluginHomeFeed) {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let auth = state.auth_status();
     Json(json!({
         "ok": true,
         "status": "ok",
@@ -1114,7 +1335,154 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "authRequired": true,
         "serviceRunning": true,
         "ytDlp": state.yt_dlp_bin.is_some(),
+        "authenticated": auth.authenticated,
+        "authMethod": auth.method,
     }))
+}
+
+fn clear_personalized_caches(state: &AppState) {
+    *state
+        .home_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    state
+        .page_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+async fn auth_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<AuthStatus>, ApiError> {
+    check_auth(&state, &headers)?;
+    Ok(Json(state.auth_status()))
+}
+
+async fn auth_start_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<AuthStatus>, ApiError> {
+    check_auth(&state, &headers)?;
+    if state.has_session() {
+        return Ok(Json(state.auth_status()));
+    }
+    let already_pending = {
+        let mut runtime = state
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runtime.state == "pending" && runtime.user_code.is_some() {
+            true
+        } else {
+            if let Some(task) = runtime.task.take() {
+                task.abort();
+            }
+            false
+        }
+    };
+    if already_pending {
+        return Ok(Json(state.auth_status()));
+    }
+
+    let code =
+        state.rp.user_auth_get_code().await.map_err(|_| {
+            ApiError::bad_gateway("No se pudo iniciar el inicio de sesión de YouTube.")
+        })?;
+    let verification_url = code.verification_url.clone();
+    let user_code = code.user_code.clone();
+    let expires_in = code.expires_in;
+    let generation = state.auth_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    {
+        let mut runtime = state
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *runtime = AuthRuntime {
+            state: "pending".to_string(),
+            verification_url: Some(verification_url),
+            user_code: Some(user_code),
+            expires_in: Some(expires_in),
+            error: None,
+            task: None,
+        };
+    }
+
+    let rp = state.rp.clone();
+    let worker_state = Arc::clone(&state);
+    let task = tokio::spawn(async move {
+        let result = rp.user_auth_wait_for_login(&code).await;
+        if worker_state.auth_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let mut runtime = worker_state
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runtime.state != "pending" {
+            return;
+        }
+        runtime.task = None;
+        match result {
+            Ok(()) => {
+                worker_state.has_oauth.store(true, Ordering::Release);
+                *runtime = AuthRuntime::connected();
+                drop(runtime);
+                clear_personalized_caches(&worker_state);
+            }
+            Err(_) => {
+                runtime.state = "failed".to_string();
+                runtime.verification_url = None;
+                runtime.user_code = None;
+                runtime.expires_in = None;
+                runtime.error = Some(
+                    "No se completó el inicio de sesión. Genera un código nuevo e inténtalo otra vez."
+                        .to_string(),
+                );
+            }
+        }
+    });
+    {
+        let mut runtime = state
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runtime.state == "pending" {
+            runtime.task = Some(task);
+        } else {
+            task.abort();
+        }
+    }
+    Ok(Json(state.auth_status()))
+}
+
+async fn auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<AuthStatus>, ApiError> {
+    check_auth(&state, &headers)?;
+    state.auth_generation.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut runtime = state
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = runtime.task.take() {
+            task.abort();
+        }
+        *runtime = AuthRuntime::idle();
+    }
+    let _ = state.rp.user_auth_logout().await;
+    let _ = state.rp.user_auth_remove_cookie().await;
+    let cookies_copy = state.cache_dir.join("cookies.txt");
+    if cookies_copy.is_file() {
+        let _ = std::fs::remove_file(cookies_copy);
+    }
+    state.has_oauth.store(false, Ordering::Release);
+    state.has_cookie.store(false, Ordering::Release);
+    clear_personalized_caches(&state);
+    Ok(Json(state.auth_status()))
 }
 
 async fn home(
@@ -1229,7 +1597,7 @@ async fn home(
         }
     }
 
-    if state.has_cookie {
+    if state.has_cookie() {
         let artists_query = rp.query().authenticated();
         let feed_query = rp.query().authenticated();
         let (saved_artists, subscription_feed) = tokio::join!(
@@ -1886,9 +2254,9 @@ async fn user_playlists(
     Query(params): Query<PageParams>,
 ) -> Result<Json<PluginPlaylistsPage>, ApiError> {
     check_auth(&state, &headers)?;
-    if !state.has_cookie {
+    if !state.has_cookie() {
         return Err(ApiError::unauthorized(
-            "YouTube Music cookies required for user playlists. Run: ciacco-ytm-bridge.exe set-cookies <cookies.txt>",
+            "La importación de listas necesita cookies web de YouTube Music. OAuth por sí solo no habilita esta operación.",
         ));
     }
     let rp = state.rp.clone();
@@ -1921,9 +2289,9 @@ async fn user_likes(
     Query(params): Query<PageParams>,
 ) -> Result<Json<PluginTracksPage>, ApiError> {
     check_auth(&state, &headers)?;
-    if !state.has_cookie {
+    if !state.has_cookie() {
         return Err(ApiError::unauthorized(
-            "YouTube Music cookies required for liked tracks. Run: ciacco-ytm-bridge.exe set-cookies <cookies.txt>",
+            "La importación de Me gusta necesita cookies web de YouTube Music. OAuth por sí solo no habilita esta operación.",
         ));
     }
     let rp = state.rp.clone();
@@ -1958,9 +2326,9 @@ async fn user_subscriptions(
     Query(params): Query<PageParams>,
 ) -> Result<Json<PluginSubscriptionsPage>, ApiError> {
     check_auth(&state, &headers)?;
-    if !state.has_cookie {
+    if !state.has_cookie() {
         return Err(ApiError::unauthorized(
-            "YouTube Music cookies required for subscriptions. Run: ciacco-ytm-bridge.exe set-cookies <cookies.txt>",
+            "La importación de suscripciones necesita cookies web de YouTube Music. OAuth por sí solo no habilita esta operación.",
         ));
     }
     let rp = state.rp.clone();
@@ -2081,7 +2449,7 @@ impl ProxyTrack {
     fn new(remote_id: &str) -> Self {
         Self {
             remote_id: remote_id.to_string(),
-            desired_itag: AtomicU32::new(PREFERRED_YTDLP_ITAG),
+            desired_itag: AtomicU32::new(PREFERRED_AUDIO_ITAG),
             meta: AsyncRwLock::new(None),
             primary: AsyncRwLock::new(None),
             secondary: AsyncRwLock::new(None),
@@ -2374,25 +2742,31 @@ fn parse_visionos_audio_format(
         return Err("VISIONOS no ofreció audio no-DRM con URL permitida".to_string());
     }
     if let Some(wanted) = wanted_itag {
-        if let Some(found) = candidates.iter().find(|candidate| candidate.itag == wanted) {
+        return candidates
+            .iter()
+            .find(|candidate| candidate.itag == wanted)
+            .cloned()
+            .ok_or_else(|| format!("VISIONOS no ofreció el formato de audio {wanted}"));
+    }
+    for preferred in [PREFERRED_AUDIO_ITAG, FALLBACK_AUDIO_ITAG] {
+        if let Some(found) = candidates
+            .iter()
+            .find(|candidate| candidate.itag == preferred)
+        {
             return Ok(found.clone());
         }
     }
     candidates
         .iter()
-        .find(|candidate| candidate.itag == PREFERRED_YTDLP_ITAG)
-        .or_else(|| {
-            candidates
-                .iter()
-                .filter(|candidate| candidate.mime == "audio/mp4")
-                .max_by_key(|candidate| candidate.bitrate.unwrap_or(0))
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .max_by_key(|candidate| candidate.bitrate.unwrap_or(0))
-        })
+        .filter(|candidate| candidate.mime == "audio/mp4")
+        .max_by_key(|candidate| candidate.bitrate.unwrap_or(0))
         .cloned()
+        .or_else(|| {
+            candidates
+                .iter()
+                .max_by_key(|candidate| candidate.bitrate.unwrap_or(0))
+                .cloned()
+        })
         .ok_or_else(|| "No había formatos de audio utilizables".to_string())
 }
 
@@ -2535,7 +2909,7 @@ async fn resolve_via_rustypipe(
     remote_id: &str,
     wanted_itag: Option<u32>,
 ) -> Result<(UpstreamStream, AudioMeta), String> {
-    let player = fetch_ios_player(&state.rp, remote_id, state.has_session)
+    let player = fetch_ios_player(&state.rp, remote_id, state.has_session())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -2551,10 +2925,9 @@ async fn resolve_via_rustypipe(
             .find(|s| s.itag == itag)
             .ok_or_else(|| format!("RustyPipe no ofreció el formato de audio {itag}"))?
     } else {
-        candidates
-            .iter()
-            .copied()
-            .find(|s| s.itag == PREFERRED_YTDLP_ITAG)
+        [PREFERRED_AUDIO_ITAG, FALLBACK_AUDIO_ITAG]
+            .into_iter()
+            .find_map(|itag| candidates.iter().copied().find(|s| s.itag == itag))
             .or_else(|| {
                 candidates
                     .iter()
@@ -3129,7 +3502,9 @@ fn safe_image_mime(raw: &str) -> Option<String> {
 }
 
 fn artwork_paths(state: &AppState, id: &str) -> (PathBuf, PathBuf) {
-    let dir = state.cache_dir.join("artwork");
+    let dir = state
+        .cache_dir
+        .join(format!("artwork-v{ARTWORK_CACHE_VERSION}"));
     (
         dir.join(format!("{id}.bin")),
         dir.join(format!("{id}.type")),
@@ -3319,7 +3694,21 @@ async fn serve_artwork(
     }
     let upstream = artwork_upstream_for(&state, &id)
         .ok_or_else(|| ApiError::not_found("Artwork not found"))?;
-    let entry = fetch_artwork_upstream(&state, &id, &upstream).await?;
+    let mut last_error = None;
+    let mut entry = None;
+    for candidate in artwork_upstream_candidates(&upstream) {
+        match fetch_artwork_upstream(&state, &id, &candidate).await {
+            Ok(fetched) => {
+                entry = Some(fetched);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let entry = entry.ok_or_else(|| {
+        last_error
+            .unwrap_or_else(|| ApiError::bad_gateway(format!("Artwork fetch failed for {id}")))
+    })?;
     artwork_memory_put(&state, &id, entry.clone());
     artwork_disk_put(&state, &id, &entry).await;
     artwork_http_response(entry)
@@ -3861,8 +4250,14 @@ async fn main() {
     let state = Arc::new(AppState {
         rp,
         bearer_token,
-        has_session: has_cookie || has_oauth,
-        has_cookie,
+        has_cookie: AtomicBool::new(has_cookie),
+        has_oauth: AtomicBool::new(has_oauth),
+        auth_generation: AtomicU64::new(0),
+        auth: Mutex::new(if has_oauth || has_cookie {
+            AuthRuntime::connected()
+        } else {
+            AuthRuntime::idle()
+        }),
         yt_dlp_bin: yt_dlp_bin.clone(),
         http,
         cache_dir: cache_dir.clone(),
@@ -3880,6 +4275,9 @@ async fn main() {
 
     let app = Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/auth/status", get(auth_status))
+        .route("/v1/auth/device", post(auth_start_device))
+        .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/home", get(home))
         .route("/v1/search", get(search))
         .route("/v1/artwork/{id}", get(serve_artwork))
@@ -4208,8 +4606,10 @@ mod tests {
         Arc::new(AppState {
             rp,
             bearer_token: "test-token".into(),
-            has_session: false,
-            has_cookie: false,
+            has_cookie: AtomicBool::new(false),
+            has_oauth: AtomicBool::new(false),
+            auth_generation: AtomicU64::new(0),
+            auth: Mutex::new(AuthRuntime::idle()),
             yt_dlp_bin: None,
             http,
             cache_dir,
@@ -4243,7 +4643,38 @@ mod tests {
     }
 
     #[test]
-    fn visionos_player_selects_non_drm_itag_140_and_validates_urls() {
+    fn auth_status_exposes_web_cookie_capability_separately_from_oauth() {
+        let cache = std::env::temp_dir().join(format!(
+            "ytm-bridge-auth-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = test_app_state(reqwest::Client::new(), cache.clone());
+        state.has_oauth.store(true, Ordering::Release);
+        state.has_cookie.store(false, Ordering::Release);
+        let oauth = state.auth_status();
+        assert!(oauth.authenticated);
+        assert_eq!(oauth.method.as_deref(), Some("oauth"));
+        assert!(!oauth.library_import_available);
+
+        state.has_cookie.store(true, Ordering::Release);
+        let both = state.auth_status();
+        assert!(both.authenticated);
+        assert!(both.library_import_available);
+
+        state.has_oauth.store(false, Ordering::Release);
+        let cookie = state.auth_status();
+        assert!(cookie.authenticated);
+        assert_eq!(cookie.method.as_deref(), Some("cookies"));
+        assert!(cookie.library_import_available);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn visionos_player_prefers_opus_251_and_falls_back_to_aac_140() {
         let now = 1_700_000_000u64;
         let player = json!({
             "playabilityStatus": { "status": "OK" },
@@ -4254,7 +4685,7 @@ mod tests {
                         "itag": 251,
                         "mimeType": "audio/webm; codecs=\"opus\"",
                         "bitrate": 160000,
-                        "contentLength": "999",
+                        "contentLength": "6126038",
                         "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=251&expire=1700003600"
                     },
                     {
@@ -4281,11 +4712,23 @@ mod tests {
             }
         });
         let selected = parse_visionos_audio_format(&player, None, now).unwrap();
-        assert_eq!(selected.itag, 140);
-        assert_eq!(selected.mime, "audio/mp4");
-        assert_eq!(selected.total_len, 4_931_234);
-        assert_eq!(selected.bitrate, Some(130));
-        assert_eq!(selected.expires_unix, 1_700_004_000);
+        assert_eq!(selected.itag, 251);
+        assert_eq!(selected.mime, "audio/webm");
+        assert_eq!(selected.total_len, 6_126_038);
+        assert_eq!(selected.bitrate, Some(160));
+        assert_eq!(selected.expires_unix, 1_700_003_600);
+
+        let mut without_opus = player.clone();
+        without_opus["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|format| format["itag"] != 251);
+        let fallback = parse_visionos_audio_format(&without_opus, None, now).unwrap();
+        assert_eq!(fallback.itag, 140);
+        assert_eq!(fallback.mime, "audio/mp4");
+        assert_eq!(fallback.total_len, 4_931_234);
+        assert_eq!(fallback.bitrate, Some(130));
+        assert_eq!(fallback.expires_unix, 1_700_004_000);
 
         assert!(valid_visionos_audio_url(
             "https://rr1---sn.googlevideo.com/videoplayback?itag=140"
@@ -4338,7 +4781,14 @@ mod tests {
         let state = test_app_state(http.clone(), dir.clone());
         let upstream = "https://i.ytimg.com/vi/khnokW3Mw24/hqdefault.jpg";
         let proxy = artwork_proxy_url(&state, Some(upstream.to_string())).unwrap();
-        let id = proxy.rsplit('/').next().unwrap().to_string();
+        let id = proxy
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
         assert!(valid_artwork_id(&id));
         assert_eq!(artwork_upstream_for(&state, &id).as_deref(), Some(upstream));
 
@@ -4347,6 +4797,106 @@ mod tests {
             artwork_upstream_for(&recreated, &id).as_deref(),
             Some(upstream)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_google_and_youtube_cover_thumbnails() {
+        assert_eq!(
+            upgrade_cover_thumbnail_url("https://yt3.googleusercontent.com/abc=w120-h120-l90-rj"),
+            "https://yt3.googleusercontent.com/abc=w1080-h1080-l90-rj"
+        );
+        assert_eq!(
+            upgrade_cover_thumbnail_url("https://lh3.googleusercontent.com/abc=w120-h120-p-l90-rj"),
+            "https://lh3.googleusercontent.com/abc=w1080-h1080-p-l90-rj"
+        );
+        assert_eq!(
+            upgrade_cover_thumbnail_url("https://yt3.ggpht.com/abc=w120-h120-l90-rj-dcJSSab50I"),
+            "https://yt3.ggpht.com/abc=w1080-h1080-l90-rj-dcJSSab50I"
+        );
+        assert_eq!(
+            upgrade_cover_thumbnail_url("https://lh3.googleusercontent.com/abc=s576"),
+            "https://lh3.googleusercontent.com/abc=s1080"
+        );
+        assert_eq!(
+            upgrade_cover_thumbnail_url("https://lh3.googleusercontent.com/abc=s1200"),
+            "https://lh3.googleusercontent.com/abc=s1200"
+        );
+        let signed = "https://i.ytimg.com/vi/khnokW3Mw24/hqdefault.jpg?sqp=abc&rs=def";
+        assert_eq!(
+            upgrade_cover_thumbnail_url(signed),
+            "https://i.ytimg.com/vi/khnokW3Mw24/maxresdefault.jpg"
+        );
+        assert_eq!(
+            upgrade_cover_thumbnail_url("https://img.youtube.com/vi/YFHeEhzWlE0/hq720.jpg?sqp=abc"),
+            "https://i.ytimg.com/vi/YFHeEhzWlE0/maxresdefault.jpg"
+        );
+        assert_eq!(
+            upgrade_cover_thumbnail_url("https://example.test/cover.jpg?w=120"),
+            "https://example.test/cover.jpg?w=120"
+        );
+    }
+
+    #[test]
+    fn artwork_candidates_fall_back_from_maxres_to_smaller_video_thumbnails() {
+        let candidates = artwork_upstream_candidates(
+            "https://i.ytimg.com/vi/YFHeEhzWlE0/hq720.jpg?sqp=abc&rs=def",
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                "https://i.ytimg.com/vi/YFHeEhzWlE0/maxresdefault.jpg",
+                "https://i.ytimg.com/vi/YFHeEhzWlE0/hq720.jpg",
+                "https://i.ytimg.com/vi/YFHeEhzWlE0/sddefault.jpg",
+                "https://i.ytimg.com/vi/YFHeEhzWlE0/hqdefault.jpg",
+                "https://i.ytimg.com/vi/YFHeEhzWlE0/mqdefault.jpg",
+                "https://i.ytimg.com/vi/YFHeEhzWlE0/default.jpg",
+                "https://i.ytimg.com/vi/YFHeEhzWlE0/hq720.jpg?sqp=abc&rs=def",
+            ]
+        );
+        let cover =
+            artwork_upstream_candidates("https://yt3.googleusercontent.com/abc=w120-h120-l90-rj");
+        assert_eq!(
+            cover,
+            vec![
+                "https://yt3.googleusercontent.com/abc=w1080-h1080-l90-rj",
+                "https://yt3.googleusercontent.com/abc=w120-h120-l90-rj",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn artwork_cache_v2_ignores_legacy_low_resolution_images_and_upgrades_urls() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-bridge-artwork-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let upstream = "https://yt3.googleusercontent.com/abc=w120-h120-l90-rj";
+        let id = artwork_id_for(upstream);
+        let legacy_dir = dir.join("artwork");
+        std::fs::create_dir_all(legacy_dir.join("urls")).unwrap();
+        std::fs::write(legacy_dir.join(format!("{id}.bin")), [1_u8, 2, 3]).unwrap();
+        std::fs::write(legacy_dir.join(format!("{id}.type")), "image/jpeg").unwrap();
+        std::fs::write(legacy_dir.join("urls").join(format!("{id}.url")), upstream).unwrap();
+
+        let (bytes_path, _) = artwork_paths(&state, &id);
+        assert!(bytes_path.to_string_lossy().contains("artwork-v2"));
+        assert!(
+            artwork_disk_get(&state, &id).await.is_none(),
+            "legacy low-resolution bytes must not be served from the new cache"
+        );
+        let resolved = artwork_upstream_for(&state, &id).unwrap();
+        assert_eq!(
+            artwork_upstream_candidates(&resolved)[0],
+            "https://yt3.googleusercontent.com/abc=w1080-h1080-l90-rj"
+        );
+        let proxy = artwork_proxy_url(&state, Some(upstream.to_string())).unwrap();
+        assert!(proxy.contains(&format!("/v1/artwork/{id}?v=2")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4379,13 +4929,13 @@ mod tests {
             url: primary_url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_YTDLP_ITAG),
+            itag: Some(PREFERRED_AUDIO_ITAG),
         });
         *track.secondary.write().await = Some(UpstreamStream {
             url: secondary_url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_YTDLP_ITAG),
+            itag: Some(PREFERRED_AUDIO_ITAG),
         });
 
         // Two identical concurrent requests must share the same prefix fetch.
@@ -4438,7 +4988,7 @@ mod tests {
             url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_YTDLP_ITAG),
+            itag: Some(PREFERRED_AUDIO_ITAG),
         };
         let err = fetch_upstream_range(&http, &source, 1024, 2047)
             .await
