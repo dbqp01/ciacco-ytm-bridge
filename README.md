@@ -4,10 +4,10 @@ Plugin HTTP externo de **YouTube Music** para Ciacco v5 (`"runtime": "http"`).
 Vive en su propio repo/proceso con su propia licencia (**GPL-3.0-or-later**, ver `LICENSE` y `NOTICE`): no enlaza ni contamina el núcleo MIT de Ciacco.
 
 - **Catálogo y biblioteca (`rustypipe` 0.11.4 como dependencia Cargo):** inicio con estantes nativos (`/v1/home`), búsqueda, álbumes, playlists, artistas, radio, relacionados, letras y playlists/Me gusta/suscripciones de la cuenta, con paginación real por continuaciones. RustyPipe se actualiza cambiando la versión del crate, sin copiar ni mantener su código dentro del bridge.
-- **Portadas y metadatos en 0.5.2:** las imágenes se sirven mediante `/v1/artwork/{id}?v=2` con lista blanca de hosts de YouTube, verificación de tipo de imagen, deduplicación, caché versionada en memoria y en disco, y mejora de miniaturas (hasta 1080 px cuando la fuente lo permite). Los ítems incompletos se completan con `music_details` (título, artistas, álbum cuando la fuente lo expone, duración y portada), con caché y tiempo límite. Si YouTube Music no publica un álbum para un video o una mezcla, el campo queda vacío: no se inventa.
+- **Búsqueda rápida y portadas en 0.5.3:** la búsqueda de pistas devuelve la vista disponible con un presupuesto de enriquecimiento de 180 ms, completa el resto en segundo plano y actualiza la caché. Las imágenes se sirven mediante `/v1/artwork/{id}?v=2` con lista blanca de hosts de YouTube, verificación de tipo de imagen, deduplicación, caché versionada en memoria y en disco, y mejora de miniaturas (hasta 1080 px cuando la fuente lo permite). Los ítems incompletos se completan con `music_details`; si YouTube Music no publica un álbum, el campo queda vacío y no se inventa.
 - **Audio nativo en Ciacco:** `/v1/streams/resolve` devuelve siempre una URL local estable (`/v1/audio/{remoteId}`) con `Range`/`206`. El bridge prefiere **Opus 251** (WebM, ~160 kbps, 48 kHz; sin remuestreo en Windows) y cae a **AAC 140** (~130 kbps, 44.1 kHz) cuando Opus no está disponible. Ciacco lo reproduce con su `HttpRangeSource` + `SymphoniaDecoder` + motor/EQ/Sinestecia, como si fuera un FLAC local. No hay reproductor embebido ni audio "externo".
 - **Descargas:** Ciacco descarga la misma pista resuelta a `downloads/<plugin>/...` y la indexa en la biblioteca.
-- **Servicio gestionado (plug and play):** el manifiesto 0.5.2 declara `service.artifacts` con las URLs de release, SHA-256 y rutas de `ciacco-ytm-bridge.exe` y `yt-dlp.exe`. Tras la confirmación explícita del usuario, Ciacco los descarga, verifica el hash, los instala en `<app_data>/services/ytm-bridge/versions/...`, arranca el sidecar, espera `/v1/health` y supervisa el proceso. Al detener, desinstalar o cerrar Ciacco se termina el proceso hijo. No hace falta abrir una consola ni lanzar el bridge a mano.
+- **Servicio gestionado (plug and play):** el manifiesto 0.5.3 declara `service.artifacts` con las URLs de release, SHA-256 y rutas de `ciacco-ytm-bridge.exe` y `yt-dlp.exe`. Tras la confirmación explícita del usuario, Ciacco los descarga, verifica el hash, los instala en `<app_data>/services/ytm-bridge/versions/...`, arranca el sidecar, espera `/v1/health` y supervisa el proceso. Al detener, desinstalar o cerrar Ciacco se termina el proceso hijo. No hace falta abrir una consola ni lanzar el bridge a mano.
 - **Apagado por defecto:** el manifiesto declara `"defaultEnabled": false`; el plugin no se activa ni descarga nada hasta que el usuario confirma la conexión.
 
 ## Cómo resuelve el audio
@@ -17,7 +17,18 @@ Vive en su propio repo/proceso con su propia licencia (**GPL-3.0-or-later**, ver
 3. **Refresco y respaldo `yt-dlp.exe`:** si la URL caduca o responde `401/403/410/416`, el bridge pide una URL nueva y reintenta el rango sin reiniciar el proceso ni el reproductor. Si la vía primaria falla, `yt-dlp.exe` (cliente `visionos`, mismo itag) se resuelve de forma perezosa como respaldo por rango. No hay descarga completa previa ni dos intentos normales de `yt-dlp`.
 4. **Archivos locales heredados:** `/v1/media/{archivo}` sigue sirviendo las descargas completas que existan en `<cache>/media/*.m4a` de versiones anteriores, con `Range`/`206`. La descarga completa ya no es el camino normal de reproducción.
 
-Cada pista activa mantiene una caché LRU de hasta 8 pistas en memoria. En la medición real de QA con 0.5.2, `resolve` en frío tardó 686 ms, el primer rango `bytes=0-65535` respondió `206` en 122 ms y un seek a `bytes=3000000-3065535` respondió `206` en 8 ms. La decodificación HTTP Range y el seek del WebM Opus con el motor nativo de Ciacco se validaron además con una prueba Rust contra el proxy local.
+Cada pista activa mantiene una caché LRU de hasta 8 pistas en memoria. La búsqueda
+de tracks/videos devuelve primero la vista disponible y espera como máximo 180 ms
+por el enriquecimiento de `music_details`; el resto continúa en segundo plano y
+actualiza la caché de búsqueda. El arranque calienta en segundo plano el visitante
+de VISIONOS y el cliente de búsqueda, sin bloquear `/v1/health`.
+
+En la medición Release local del árbol actual con caché temporal, el arranque
+caliente dejó la primera búsqueda `all` en 674 ms (frente a 1119 ms con la caché
+fría anterior), `resolve` en 100 ms (frente a 603–686 ms) y el primer rango
+`bytes=0-65535` en 1 ms cuando el prefijo ya estaba calentado. La decodificación
+HTTP Range y el seek del WebM Opus con el motor nativo de Ciacco se validaron
+además con una prueba Rust contra el proxy local.
 
 `dist/yt-dlp.exe` es un ejecutable independiente (Unlicense) que puede actualizarse con `.\dist\yt-dlp.exe -U`. Si `rustypipe-botguard` está en `PATH` o junto al ejecutable, rustypipe lo usa para tokens PO en las operaciones autenticadas.
 

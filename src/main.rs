@@ -81,6 +81,7 @@ const TRACK_DETAILS_CACHE_CAP: usize = 512;
 const TRACK_DETAILS_TTL: Duration = Duration::from_secs(30 * 60);
 const TRACK_DETAILS_NEGATIVE_TTL: Duration = Duration::from_secs(5 * 60);
 const TRACK_DETAILS_CONCURRENCY: usize = 6;
+const SEARCH_ENRICH_BUDGET: Duration = Duration::from_millis(180);
 
 struct AppState {
     rp: RustyPipe,
@@ -974,6 +975,63 @@ async fn enrich_track_items(
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
+fn fallback_track_rows(
+    state: &AppState,
+    items: &[TrackItem],
+    fallback_album: &str,
+) -> Vec<PluginTrack> {
+    items
+        .iter()
+        .map(|item| map_track(state, item, fallback_album))
+        .collect()
+}
+
+async fn enrich_track_items_budgeted(
+    state: &Arc<AppState>,
+    items: Vec<TrackItem>,
+    fallback_album: &str,
+    cache_update: Option<(String, Option<u32>)>,
+) -> Vec<PluginTrack> {
+    let fallback_rows = fallback_track_rows(state, &items, fallback_album);
+    if items.is_empty() {
+        return fallback_rows;
+    }
+    if let Some((cache_key, next_page)) = &cache_update {
+        let fallback_result = PluginSearchResult {
+            items: fallback_rows
+                .iter()
+                .cloned()
+                .map(PluginSearchItem::Track)
+                .collect(),
+            next_page: *next_page,
+        };
+        search_cache_put(state, cache_key.clone(), &fallback_result);
+    }
+    let background_state = Arc::clone(state);
+    let background_album = fallback_album.to_string();
+    let mut task = tokio::spawn(async move {
+        let rows = enrich_track_items(&background_state, items, &background_album).await;
+        if let Some((cache_key, next_page)) = cache_update {
+            let result = PluginSearchResult {
+                items: rows.iter().cloned().map(PluginSearchItem::Track).collect(),
+                next_page,
+            };
+            search_cache_put(&background_state, cache_key, &result);
+        }
+        rows
+    });
+    match tokio::time::timeout(SEARCH_ENRICH_BUDGET, &mut task).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(_)) => fallback_rows,
+        Err(_) => {
+            tokio::spawn(async move {
+                let _ = task.await;
+            });
+            fallback_rows
+        }
+    }
+}
+
 async fn enrich_video_items(state: &Arc<AppState>, videos: Vec<VideoItem>) -> Vec<PluginTrack> {
     let mut rows = stream::iter(videos.into_iter().enumerate().map(|(index, video)| {
         let state = Arc::clone(state);
@@ -1692,7 +1750,9 @@ async fn search(
                     }
                 })
                 .await?;
-            let rows = enrich_track_items(&state, items, "").await;
+            let rows =
+                enrich_track_items_budgeted(&state, items, "", Some((cache_key.clone(), next)))
+                    .await;
             (
                 rows.into_iter().map(PluginSearchItem::Track).collect(),
                 next,
@@ -1714,7 +1774,9 @@ async fn search(
                     }
                 })
                 .await?;
-            let rows = enrich_track_items(&state, items, "").await;
+            let rows =
+                enrich_track_items_budgeted(&state, items, "", Some((cache_key.clone(), next)))
+                    .await;
             (
                 rows.into_iter().map(PluginSearchItem::Track).collect(),
                 next,
@@ -1804,7 +1866,9 @@ async fn search(
         items: dedupe_search_items(items),
         next_page,
     };
-    search_cache_put(&state, cache_key, &result);
+    if !matches!(kind, "track" | "video" | "all") {
+        search_cache_put(&state, cache_key, &result);
+    }
     Ok(Json(result))
 }
 
@@ -1920,7 +1984,8 @@ async fn combined_search(
         playlists_future
     );
 
-    let mut items = Vec::new();
+    let cache_key = format!("all\x1f{}\x1f{page}", normalized_cache_query(&query));
+    let mut other_items = Vec::new();
     let mut next_page: Option<u32> = None;
     let mut first_error: Option<ApiError> = None;
     let mut succeeded = 0usize;
@@ -1934,7 +1999,7 @@ async fn combined_search(
                         next_page = Some(next_page.map_or(next, |current| current.max(next)));
                     }
                     for row in rows {
-                        items.push($convert(row));
+                        other_items.push($convert(row));
                     }
                 }
                 Err(error) => {
@@ -1946,21 +2011,6 @@ async fn combined_search(
         };
     }
 
-    match tracks {
-        Ok((rows, next)) => {
-            succeeded += 1;
-            if let Some(next) = next {
-                next_page = Some(next_page.map_or(next, |current| current.max(next)));
-            }
-            let mapped = enrich_track_items(state, rows, "").await;
-            items.extend(mapped.into_iter().map(PluginSearchItem::Track));
-        }
-        Err(error) => {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-    }
     collect!(albums, |album| PluginSearchItem::Album(map_album(
         state, &album
     )));
@@ -1971,15 +2021,72 @@ async fn combined_search(
         map_playlist(state, &playlist)
     ));
 
+    match tracks {
+        Ok((rows, next)) => {
+            if let Some(next) = next {
+                next_page = Some(next_page.map_or(next, |current| current.max(next)));
+            }
+            let fallback_tracks = fallback_track_rows(state, &rows, "");
+            let fallback_items = fallback_tracks
+                .into_iter()
+                .map(PluginSearchItem::Track)
+                .chain(other_items.clone())
+                .collect();
+            let fallback_result = PluginSearchResult {
+                items: dedupe_search_items(fallback_items),
+                next_page,
+            };
+            search_cache_put(state, cache_key.clone(), &fallback_result);
+
+            let background_state = Arc::clone(state);
+            let background_other = other_items.clone();
+            let background_cache_key = cache_key.clone();
+            let background_next_page = next_page;
+            let mut task = tokio::spawn(async move {
+                let enriched = enrich_track_items(&background_state, rows, "").await;
+                let items = enriched
+                    .into_iter()
+                    .map(PluginSearchItem::Track)
+                    .chain(background_other)
+                    .collect();
+                let result = PluginSearchResult {
+                    items: dedupe_search_items(items),
+                    next_page: background_next_page,
+                };
+                search_cache_put(&background_state, background_cache_key, &result);
+                result.items
+            });
+            match tokio::time::timeout(SEARCH_ENRICH_BUDGET, &mut task).await {
+                Ok(Ok(items)) => {
+                    return Ok(PluginSearchResult { items, next_page });
+                }
+                Ok(Err(_)) => return Ok(fallback_result),
+                Err(_) => {
+                    tokio::spawn(async move {
+                        let _ = task.await;
+                    });
+                    return Ok(fallback_result);
+                }
+            }
+        }
+        Err(error) => {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+
     if succeeded == 0 {
         return Err(first_error
             .unwrap_or_else(|| ApiError::bad_gateway("No search provider page succeeded")));
     }
 
-    Ok(PluginSearchResult {
-        items: dedupe_search_items(items),
+    let result = PluginSearchResult {
+        items: dedupe_search_items(other_items),
         next_page,
-    })
+    };
+    search_cache_put(state, cache_key, &result);
+    Ok(result)
 }
 
 async fn get_album(
@@ -2630,6 +2737,24 @@ async fn visionos_visitor_data(state: &AppState) -> Result<String, String> {
         at: Instant::now(),
     });
     Ok(value)
+}
+
+fn spawn_runtime_warmup(state: Arc<AppState>) {
+    if std::env::var("YTM_NO_WARMUP").ok().as_deref() == Some("1") {
+        return;
+    }
+    tokio::spawn(async move {
+        let visitor_state = Arc::clone(&state);
+        let search_state = Arc::clone(&state);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async move {
+            let query = search_state.rp.query();
+            let _ = tokio::join!(
+                visionos_visitor_data(&visitor_state),
+                query.music_search_tracks("music"),
+            );
+        })
+        .await;
+    });
 }
 
 fn valid_visionos_audio_url(raw: &str) -> Option<reqwest::Url> {
@@ -4272,6 +4397,7 @@ async fn main() {
         visitor: AsyncMutex::new(None),
         track_details_cache: Mutex::new(HashMap::new()),
     });
+    spawn_runtime_warmup(Arc::clone(&state));
 
     let app = Router::new()
         .route("/v1/health", get(health))

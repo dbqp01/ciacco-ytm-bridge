@@ -1,7 +1,7 @@
 {
   "id": "ytm-bridge",
   "name": "YouTube Music Bridge",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "apiVersion": 1,
   "runtime": "http",
   "endpoint": "http://127.0.0.1:47910",
@@ -17,12 +17,12 @@
   "service": {
     "artifacts": [
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.2/ciacco-ytm-bridge.exe",
-        "sha256": "3673b602e32182bfde2ca92c3b795848b6e37999a57ac8249b976bc03a737033",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.3/ciacco-ytm-bridge.exe",
+        "sha256": "d3369d9f6234f49a2176ce034bf18d808352b8ead2960230c54e9403b6708fe4",
         "file": "ciacco-ytm-bridge.exe"
       },
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.2/yt-dlp.exe",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.3/yt-dlp.exe",
         "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
         "file": "yt-dlp.exe"
       }
