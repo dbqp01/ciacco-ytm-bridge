@@ -1,11 +1,11 @@
 {
   "id": "ytm-bridge",
   "name": "YouTube Music Bridge",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "apiVersion": 1,
   "runtime": "http",
   "endpoint": "http://127.0.0.1:47910",
-  "description": "Fuente comunitaria de YouTube Music (catalogo, biblioteca, suscripciones, radio, letras y descargas) con audio nativo via proxy HTTP local Range/206 en el motor de Ciacco, prefiriendo Opus 251 (48 kHz) con respaldo AAC 140, portadas proxificadas ?v=2 y metadatos enriquecidos sin inventar datos ausentes. RustyPipe es dependencia Cargo mantenida; yt-dlp actua como respaldo perezoso por rango, sin descarga previa de la pista. Incluye inicio de sesion OAuth device y distincion de cookies para importar biblioteca. Servicio externo gestionado: Ciacco verifica su SHA-256, lo instala aparte del nucleo MIT y supervisa el proceso local. Licencia GPL-3.0-or-later; no usa el conector oficial de Google.",
+  "description": "Fuente comunitaria de YouTube Music (catalogo, home nativo, biblioteca, suscripciones, radio, letras y descargas) con audio nativo via proxy HTTP local Range/206 en el motor de Ciacco, prefiriendo Opus 251 (48 kHz) con respaldo AAC 140, portadas proxificadas ?v=2 y metadatos enriquecidos sin inventar datos ausentes. El home usa FEmusic_home y marca los estantes de biblioteca guardada con library=true para no mezclar descubrimiento. Resuelve loudnessDb y durationMs por pista: Ciacco aplica la normalizacion solo al reproducir y conserva los bytes originales al descargar. El visitante de music.youtube.com evita 403 por rango; yt-dlp queda como respaldo unico tras el primer fallo primario. RustyPipe es dependencia Cargo mantenida. Incluye inicio de sesion OAuth device y distincion de cookies para importar biblioteca. Servicio externo gestionado: Ciacco verifica su SHA-256, lo instala aparte del nucleo MIT y supervisa el proceso local. Licencia GPL-3.0-or-later; no usa el conector oficial de Google.",
   "author": "dbqp01",
   "license": "GPL-3.0-or-later",
   "icon": "music",
@@ -17,12 +17,12 @@
   "service": {
     "artifacts": [
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.3/ciacco-ytm-bridge.exe",
-        "sha256": "d3369d9f6234f49a2176ce034bf18d808352b8ead2960230c54e9403b6708fe4",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.4/ciacco-ytm-bridge.exe",
+        "sha256": "16bd0b5f8f2397a12d59d918671c7b14114e5adc5f2c1b9314b3fad545fc179e",
         "file": "ciacco-ytm-bridge.exe"
       },
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.3/yt-dlp.exe",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.4/yt-dlp.exe",
         "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
         "file": "yt-dlp.exe"
       }

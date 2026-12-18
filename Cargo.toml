@@ -1,6 +1,6 @@
 [package]
 name = "ciacco-ytm-bridge"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "External YouTube Music HTTP plugin sidecar for Ciacco v5 (rustypipe dependency with local range proxy, GPL-3.0 process boundary)"

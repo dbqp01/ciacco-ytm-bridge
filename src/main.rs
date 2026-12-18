@@ -64,7 +64,7 @@ const ARTWORK_ALLOWED_HOSTS: &[&str] = &[
     "img.youtube.com",
 ];
 const YTDLP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
-const YOUTUBE_HOME_URL: &str = "https://www.youtube.com/";
+const MUSIC_HOME_PAGE_URL: &str = "https://music.youtube.com/";
 const VISIONOS_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const VISIONOS_CLIENT_NAME: &str = "VISIONOS";
 const VISIONOS_CLIENT_VERSION: &str = "1.02";
@@ -82,6 +82,16 @@ const TRACK_DETAILS_TTL: Duration = Duration::from_secs(30 * 60);
 const TRACK_DETAILS_NEGATIVE_TTL: Duration = Duration::from_secs(5 * 60);
 const TRACK_DETAILS_CONCURRENCY: usize = 6;
 const SEARCH_ENRICH_BUDGET: Duration = Duration::from_millis(180);
+const LIBRARY_SHELF_LIMIT: usize = 100;
+const LIBRARY_SHELF_BUDGET: Duration = Duration::from_millis(1200);
+const HOME_RADIO_LIMIT: usize = 24;
+const HOME_RADIO_TIMEOUT: Duration = Duration::from_secs(4);
+const HOME_TRACK_DETAILS_BUDGET: Duration = Duration::from_millis(700);
+const MUSIC_HOME_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const WEB_REMIX_CLIENT_VERSION: &str = "1.20241216.01.00";
+const MUSIC_HOME_TIMEOUT: Duration = Duration::from_secs(6);
+const MUSIC_HOME_MAX_SHELVES: usize = 6;
+const MUSIC_HOME_MAX_ITEMS: usize = 24;
 
 struct AppState {
     rp: RustyPipe,
@@ -238,6 +248,7 @@ struct CachedAudioTrack {
 struct ProxyTrack {
     remote_id: String,
     desired_itag: AtomicU32,
+    prefer_secondary: AtomicBool,
     meta: AsyncRwLock<Option<AudioMeta>>,
     primary: AsyncRwLock<Option<UpstreamStream>>,
     secondary: AsyncRwLock<Option<UpstreamStream>>,
@@ -252,6 +263,8 @@ struct AudioMeta {
     total_len: u64,
     mime: String,
     bitrate: Option<u32>,
+    loudness_db: Option<f32>,
+    duration_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -268,6 +281,8 @@ struct VisionosAudioFormat {
     mime: String,
     total_len: u64,
     bitrate: Option<u32>,
+    loudness_db: Option<f32>,
+    duration_ms: Option<u64>,
     itag: u32,
     expires_unix: u64,
 }
@@ -417,6 +432,7 @@ struct PluginHomeShelf {
     title: String,
     subtitle: String,
     items: Vec<PluginSearchItem>,
+    library: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -470,6 +486,10 @@ struct ResolvedStream {
     headers: HashMap<String, String>,
     mime: Option<String>,
     bitrate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loudness_db: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
     expires_at: Option<String>,
 }
 
@@ -861,6 +881,286 @@ fn map_artist_item(state: &AppState, artist: &ArtistItem) -> PluginArtist {
         artwork_url: artwork_proxy_url(state, best_thumb(&artist.avatar)),
         subscriber_count: artist.subscriber_count,
     }
+}
+
+fn music_text(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if let Some(text) = value.as_str() {
+        return text.trim().to_string();
+    }
+    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
+        return text.trim().to_string();
+    }
+    value
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|run| run.get("text").and_then(Value::as_str))
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn music_before_bullet(raw: &str) -> &str {
+    raw.split(['•', '·']).next().unwrap_or(raw).trim()
+}
+
+fn music_thumbnail_url(item: &Value) -> Option<String> {
+    let thumbs = item
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| item.pointer("/thumbnail/thumbnails"))
+        .or_else(|| item.pointer("/thumbnail/musicThumbnailRenderer/thumbnails"))?
+        .as_array()?;
+    thumbs
+        .iter()
+        .rev()
+        .find_map(|thumb| thumb.get("url").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn parse_clock_ms(raw: &str) -> u64 {
+    let raw = raw.trim();
+    if !raw.contains(':') {
+        return 0;
+    }
+    let mut seconds = 0u64;
+    for part in raw.split(':') {
+        let Ok(value) = part.trim().parse::<u64>() else {
+            return 0;
+        };
+        seconds = seconds.saturating_mul(60).saturating_add(value);
+    }
+    seconds.saturating_mul(1000)
+}
+
+fn parse_music_home_track(state: &AppState, renderer: &Value) -> Option<PluginTrack> {
+    let video_id = renderer
+        .pointer("/playlistItemData/videoId")
+        .or_else(|| renderer.pointer("/navigationEndpoint/watchEndpoint/videoId"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_remote_id)?;
+    let columns = renderer.get("flexColumns").and_then(Value::as_array);
+    let column_text = |index: usize| {
+        columns
+            .and_then(|items| items.get(index))
+            .map(|column| {
+                music_text(column.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+            })
+            .unwrap_or_default()
+    };
+    let title = column_text(0);
+    if title.is_empty() {
+        return None;
+    }
+    let artist = music_before_bullet(&column_text(1)).to_string();
+    let album = music_before_bullet(&column_text(2)).to_string();
+    let duration_ms = renderer
+        .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text")
+        .map(|value| music_text(Some(value)))
+        .map_or(0, |duration| parse_clock_ms(&duration));
+    let artwork_url = artwork_proxy_url(state, music_thumbnail_url(renderer));
+    Some(PluginTrack {
+        remote_id: video_id.to_string(),
+        title,
+        artists: if artist.is_empty() {
+            Vec::new()
+        } else {
+            vec![artist]
+        },
+        album,
+        duration_ms,
+        artwork_url,
+        mime_type: None,
+        bitrate: None,
+        lossless: Some(false),
+    })
+}
+
+fn parse_music_home_collection(state: &AppState, renderer: &Value) -> Option<PluginSearchItem> {
+    let title = music_text(renderer.pointer("/title"));
+    if title.is_empty() {
+        return None;
+    }
+    let artwork_url = artwork_proxy_url(state, music_thumbnail_url(renderer));
+    let navigation = renderer.pointer("/navigationEndpoint");
+    if let Some(video_id) = navigation
+        .and_then(|nav| nav.pointer("/watchEndpoint/videoId"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_remote_id)
+    {
+        let subtitle = music_text(renderer.pointer("/subtitle"));
+        let artist = music_before_bullet(&subtitle).to_string();
+        return Some(PluginSearchItem::Track(PluginTrack {
+            remote_id: video_id.to_string(),
+            title,
+            artists: if artist.is_empty() {
+                Vec::new()
+            } else {
+                vec![artist]
+            },
+            album: String::new(),
+            duration_ms: 0,
+            artwork_url,
+            mime_type: None,
+            bitrate: None,
+            lossless: Some(false),
+        }));
+    }
+    let browse = navigation?.get("browseEndpoint")?;
+    let raw_id = browse.get("browseId").and_then(Value::as_str)?;
+    let page_type = browse
+        .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_playlist = page_type.contains("PLAYLIST") || raw_id.starts_with("VL");
+    let raw_id = if is_playlist {
+        raw_id.strip_prefix("VL").unwrap_or(raw_id)
+    } else {
+        raw_id
+    };
+    let remote_id = sanitize_remote_id(raw_id)?;
+    if page_type.contains("ALBUM") || remote_id.starts_with("MPRE") {
+        let subtitle = music_text(renderer.pointer("/subtitle"));
+        let artist = music_before_bullet(&subtitle).to_string();
+        let year = subtitle
+            .split(['•', '·'])
+            .map(str::trim)
+            .find(|part| {
+                part.len() == 4 && part.chars().all(|character| character.is_ascii_digit())
+            })
+            .and_then(|part| part.parse::<u32>().ok());
+        return Some(PluginSearchItem::Album(PluginAlbum {
+            remote_id: remote_id.to_string(),
+            title,
+            artists: if artist.is_empty() {
+                Vec::new()
+            } else {
+                vec![artist]
+            },
+            year,
+            artwork_url,
+        }));
+    }
+    if page_type.contains("ARTIST") || remote_id.starts_with("UC") {
+        return Some(PluginSearchItem::Artist(PluginArtist {
+            remote_id: remote_id.to_string(),
+            name: title,
+            artwork_url,
+            subscriber_count: None,
+        }));
+    }
+    if is_playlist {
+        return Some(PluginSearchItem::Playlist(PluginPlaylist {
+            remote_id: remote_id.to_string(),
+            title,
+            track_count: None,
+            artwork_url,
+        }));
+    }
+    None
+}
+
+fn parse_music_home_shelves(state: &AppState, payload: &Value) -> Vec<PluginHomeShelf> {
+    let Some(sections) = payload
+        .pointer(
+            "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
+        )
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut shelves = Vec::new();
+    for (index, section) in sections.iter().enumerate() {
+        let (title, contents) = if let Some(carousel) = section.get("musicCarouselShelfRenderer") {
+            (
+                music_text(carousel.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")),
+                carousel.get("contents").and_then(Value::as_array),
+            )
+        } else if let Some(shelf) = section.get("musicShelfRenderer") {
+            (
+                music_text(shelf.get("title")),
+                shelf.get("contents").and_then(Value::as_array),
+            )
+        } else {
+            continue;
+        };
+        let Some(contents) = contents else {
+            continue;
+        };
+        let mut items = Vec::new();
+        for item in contents {
+            if items.len() >= MUSIC_HOME_MAX_ITEMS {
+                break;
+            }
+            if let Some(renderer) = item.get("musicResponsiveListItemRenderer") {
+                if let Some(track) = parse_music_home_track(state, renderer) {
+                    items.push(PluginSearchItem::Track(track));
+                }
+            } else if let Some(renderer) = item.get("musicTwoRowItemRenderer") {
+                if let Some(entry) = parse_music_home_collection(state, renderer) {
+                    items.push(entry);
+                }
+            }
+        }
+        if items.is_empty() {
+            continue;
+        }
+        shelves.push(PluginHomeShelf {
+            id: format!("ytm-home-{index}"),
+            title: if title.trim().is_empty() {
+                "Para ti".into()
+            } else {
+                title
+            },
+            subtitle: "Selección de YouTube Music".into(),
+            items,
+            library: false,
+        });
+        if shelves.len() >= MUSIC_HOME_MAX_SHELVES {
+            break;
+        }
+    }
+    shelves
+}
+
+fn cookie_header_from_netscape(state: &AppState) -> Option<String> {
+    let raw = std::fs::read_to_string(state.cache_dir.join("cookies.txt")).ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut pairs = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
+            continue;
+        }
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let domain = fields[0]
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if !(domain == "youtube.com"
+            || domain.ends_with(".youtube.com")
+            || domain == "google.com"
+            || domain.ends_with(".google.com"))
+        {
+            continue;
+        }
+        let name = fields[5].trim();
+        let value = fields[6].trim();
+        if name.is_empty() || value.is_empty() || !seen.insert(name.to_string()) {
+            continue;
+        }
+        pairs.push(format!("{name}={value}"));
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
 fn track_item_needs_details(track: &TrackItem) -> bool {
@@ -1543,6 +1843,167 @@ async fn auth_logout(
     Ok(Json(state.auth_status()))
 }
 
+async fn collect_home_paginator<T: FromYtItem + Send>(
+    rp: &RustyPipe,
+    first: Paginator<T>,
+    limit: usize,
+    budget: Duration,
+) -> Vec<T> {
+    let started = Instant::now();
+    let mut items = first.items;
+    let mut ctoken = first.ctoken;
+    let mut visitor = first.visitor_data;
+    let endpoint = first.endpoint;
+    while items.len() < limit {
+        let Some(token) = ctoken.take() else {
+            break;
+        };
+        if started.elapsed() >= budget {
+            break;
+        }
+        let cursor = PageCursor {
+            ctoken: token,
+            endpoint,
+            visitor_data: visitor.clone(),
+            authenticated: true,
+        };
+        match fetch_continuation::<T>(rp, &cursor).await {
+            Ok(page) => {
+                items.extend(page.items);
+                ctoken = page.ctoken;
+                if page.visitor_data.is_some() {
+                    visitor = page.visitor_data;
+                }
+            }
+            Err(err) => {
+                eprintln!("home library continuation failed: {err}");
+                break;
+            }
+        }
+    }
+    items.truncate(limit);
+    items
+}
+
+async fn fetch_music_home_shelves(state: &Arc<AppState>) -> Vec<PluginHomeShelf> {
+    let visitor = match state.rp.query().get_visitor_data(false).await {
+        Ok(value) if !value.is_empty() => value,
+        _ => visionos_visitor_data(state).await.unwrap_or_default(),
+    };
+    let user_agent = state
+        .rp
+        .query()
+        .user_agent(ClientType::DesktopMusic)
+        .into_owned();
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": WEB_REMIX_CLIENT_VERSION,
+                "platform": "DESKTOP",
+                "originalUrl": "https://music.youtube.com/",
+                "hl": "es",
+                "gl": "US",
+                "visitorData": &visitor,
+            },
+            "request": { "useSsl": true },
+        },
+        "browseId": "FEmusic_home",
+    });
+    let cookie = if state.has_cookie() {
+        cookie_header_from_netscape(state)
+    } else {
+        None
+    };
+    let payload = tokio::time::timeout(MUSIC_HOME_TIMEOUT, async {
+        let mut request = state
+            .http
+            .post(MUSIC_HOME_URL)
+            .header(header::USER_AGENT, user_agent)
+            .header(header::ACCEPT_LANGUAGE, "es-ES,es;q=0.9,en;q=0.6")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION)
+            .header("X-Goog-Visitor-Id", &visitor)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/");
+        if let Some(cookie) = cookie {
+            request = request
+                .header(header::COOKIE, cookie)
+                .header("X-Goog-AuthUser", "0");
+        }
+        let response = request.json(&body).send().await.ok()?;
+        if !response.status().is_success() {
+            eprintln!("music home returned HTTP {}", response.status().as_u16());
+            return None;
+        }
+        response.json::<Value>().await.ok()
+    })
+    .await;
+    let payload = match payload {
+        Ok(Some(payload)) => payload,
+        _ => return Vec::new(),
+    };
+    parse_music_home_shelves(state, &payload)
+}
+
+async fn home_track_rows(state: &Arc<AppState>, items: Vec<TrackItem>) -> Vec<PluginTrack> {
+    let fallback = fallback_track_rows(state, &items, "");
+    if items.is_empty() {
+        return fallback;
+    }
+    match tokio::time::timeout(
+        HOME_TRACK_DETAILS_BUDGET,
+        enrich_track_items(state, items, ""),
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => fallback,
+    }
+}
+
+async fn recommendation_shelf(
+    state: &Arc<AppState>,
+    seed_id: Option<String>,
+    authenticated: bool,
+) -> Option<PluginHomeShelf> {
+    let seed_id = seed_id?;
+    let query = if authenticated {
+        state.rp.query().authenticated()
+    } else {
+        state.rp.query()
+    };
+    let radio = tokio::time::timeout(
+        HOME_RADIO_TIMEOUT,
+        query.music_radio_track(seed_id.as_str()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(seed_id);
+    let tracks: Vec<TrackItem> = radio
+        .items
+        .into_iter()
+        .filter(|track| !track.id.is_empty() && seen.insert(track.id.clone()))
+        .take(HOME_RADIO_LIMIT)
+        .collect();
+    if tracks.is_empty() {
+        return None;
+    }
+    let rows = home_track_rows(state, tracks).await;
+    if rows.is_empty() {
+        return None;
+    }
+    Some(PluginHomeShelf {
+        id: "for-you".into(),
+        title: "Para ti".into(),
+        subtitle: "Recomendaciones de YouTube Music".into(),
+        items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+        library: false,
+    })
+}
+
 async fn home(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1552,47 +2013,72 @@ async fn home(
         return Ok(Json(feed));
     }
     let rp = state.rp.clone();
+    let has_cookie = state.has_cookie();
     let (charts_query, albums_query, videos_query) = (rp.query(), rp.query(), rp.query());
-    let (charts, new_albums, new_videos) = tokio::join!(
+    let auth_queries = async {
+        if !has_cookie {
+            return None;
+        }
+        let albums = rp.query().authenticated();
+        let playlists = rp.query().authenticated();
+        let tracks = rp.query().authenticated();
+        let artists = rp.query().authenticated();
+        let history = rp.query().authenticated();
+        let feed = rp.query().authenticated();
+        Some(tokio::join!(
+            albums.music_saved_albums(),
+            playlists.music_saved_playlists(),
+            tracks.music_saved_tracks(),
+            artists.music_saved_artists(),
+            history.music_history(),
+            feed.subscription_feed(),
+        ))
+    };
+    let (charts, new_albums, new_videos, auth_results, music_home_shelves) = tokio::join!(
         charts_query.music_charts(None),
         albums_query.music_new_albums(),
         videos_query.music_new_videos(),
+        auth_queries,
+        fetch_music_home_shelves(&state),
     );
-    let mut shelves = Vec::new();
+    let mut discovery_shelves = Vec::new();
     let mut first_error: Option<String> = None;
+    let mut guest_seed: Option<String> = None;
+    let mut first_new_album_id: Option<String> = None;
 
     match charts {
         Ok(charts) => {
+            if let Some(track) = charts.top_tracks.first() {
+                guest_seed.get_or_insert_with(|| track.id.clone());
+            }
             if !charts.top_tracks.is_empty() {
-                let rows = enrich_track_items(
-                    &state,
-                    charts.top_tracks.iter().take(12).cloned().collect(),
-                    "",
-                )
-                .await;
-                shelves.push(PluginHomeShelf {
+                let rows =
+                    home_track_rows(&state, charts.top_tracks.iter().take(12).cloned().collect())
+                        .await;
+                discovery_shelves.push(PluginHomeShelf {
                     id: "charts-top".into(),
                     title: "Éxitos ahora".into(),
                     subtitle: "Lo más escuchado en YouTube Music".into(),
                     items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+                    library: false,
                 });
             }
             if !charts.trending_tracks.is_empty() {
-                let rows = enrich_track_items(
+                let rows = home_track_rows(
                     &state,
                     charts.trending_tracks.iter().take(12).cloned().collect(),
-                    "",
                 )
                 .await;
-                shelves.push(PluginHomeShelf {
+                discovery_shelves.push(PluginHomeShelf {
                     id: "charts-trending".into(),
                     title: "Tendencias".into(),
                     subtitle: "Lo que está sonando esta semana".into(),
                     items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+                    library: false,
                 });
             }
             if !charts.artists.is_empty() {
-                shelves.push(PluginHomeShelf {
+                discovery_shelves.push(PluginHomeShelf {
                     id: "charts-artists".into(),
                     title: "Artistas destacados".into(),
                     subtitle: "Los más escuchados del momento".into(),
@@ -1602,10 +2088,11 @@ async fn home(
                         .take(12)
                         .map(|a| PluginSearchItem::Artist(map_artist_item(&state, a)))
                         .collect(),
+                    library: false,
                 });
             }
             if !charts.playlists.is_empty() {
-                shelves.push(PluginHomeShelf {
+                discovery_shelves.push(PluginHomeShelf {
                     id: "charts-playlists".into(),
                     title: "Mezclas por género".into(),
                     subtitle: "Selecciones de YouTube Music".into(),
@@ -1615,6 +2102,7 @@ async fn home(
                         .take(12)
                         .map(|p| PluginSearchItem::Playlist(map_playlist(&state, p)))
                         .collect(),
+                    library: false,
                 });
             }
         }
@@ -1622,74 +2110,216 @@ async fn home(
     }
 
     match new_albums {
-        Ok(albums) if !albums.is_empty() => shelves.push(PluginHomeShelf {
-            id: "new-albums".into(),
-            title: "Nuevos álbumes".into(),
-            subtitle: "Lanzamientos recientes".into(),
-            items: albums
-                .iter()
-                .take(12)
-                .map(|a| PluginSearchItem::Album(map_album(&state, a)))
-                .collect(),
-        }),
-        Ok(_) => {}
-        Err(err) => {
-            first_error.get_or_insert(err.to_string());
+        Ok(albums) => {
+            first_new_album_id = albums.first().map(|album| album.id.clone());
+            if !albums.is_empty() {
+                discovery_shelves.push(PluginHomeShelf {
+                    id: "new-albums".into(),
+                    title: "Nuevos álbumes".into(),
+                    subtitle: "Lanzamientos recientes".into(),
+                    items: albums
+                        .iter()
+                        .take(12)
+                        .map(|a| PluginSearchItem::Album(map_album(&state, a)))
+                        .collect(),
+                    library: false,
+                });
+            }
         }
-    };
-
-    match new_videos {
-        Ok(videos) if !videos.is_empty() => {
-            let rows =
-                enrich_track_items(&state, videos.iter().take(12).cloned().collect(), "").await;
-            shelves.push(PluginHomeShelf {
-                id: "new-videos".into(),
-                title: "Nuevos videos".into(),
-                subtitle: "Estrenos musicales".into(),
-                items: rows.into_iter().map(PluginSearchItem::Track).collect(),
-            });
-        }
-        Ok(_) => {}
         Err(err) => {
             first_error.get_or_insert(err.to_string());
         }
     }
 
-    if state.has_cookie() {
-        let artists_query = rp.query().authenticated();
-        let feed_query = rp.query().authenticated();
-        let (saved_artists, subscription_feed) = tokio::join!(
-            artists_query.music_saved_artists(),
-            feed_query.subscription_feed(),
-        );
-        if let Ok(artists) = saved_artists {
-            if !artists.items.is_empty() {
-                shelves.push(PluginHomeShelf {
-                    id: "user-artists".into(),
-                    title: "Tus artistas".into(),
-                    subtitle: "Artistas que sigues en YouTube Music".into(),
-                    items: artists
-                        .items
-                        .iter()
-                        .take(12)
-                        .map(|artist| PluginSearchItem::Artist(map_artist_item(&state, artist)))
-                        .collect(),
+    match new_videos {
+        Ok(videos) => {
+            if let Some(video) = videos.first() {
+                guest_seed.get_or_insert_with(|| video.id.clone());
+            }
+            if !videos.is_empty() {
+                let rows = home_track_rows(&state, videos.iter().take(12).cloned().collect()).await;
+                discovery_shelves.push(PluginHomeShelf {
+                    id: "new-videos".into(),
+                    title: "Nuevos videos".into(),
+                    subtitle: "Estrenos musicales".into(),
+                    items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+                    library: false,
                 });
+            }
+        }
+        Err(err) => {
+            first_error.get_or_insert(err.to_string());
+        }
+    }
+
+    let mut personal_shelves = Vec::new();
+    let mut history_shelf = None;
+    let mut saved_track_seed: Option<String> = None;
+    let mut history_seed: Option<String> = None;
+
+    if let Some((
+        saved_albums,
+        saved_playlists,
+        saved_tracks,
+        saved_artists,
+        history,
+        subscription_feed,
+    )) = auth_results
+    {
+        let (saved_album_items, saved_playlist_items, saved_track_items, saved_artist_items) = tokio::join!(
+            async {
+                match saved_albums {
+                    Ok(page) => {
+                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
+                            .await
+                    }
+                    Err(_) => Vec::new(),
+                }
+            },
+            async {
+                match saved_playlists {
+                    Ok(page) => {
+                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
+                            .await
+                    }
+                    Err(_) => Vec::new(),
+                }
+            },
+            async {
+                match saved_tracks {
+                    Ok(page) => {
+                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
+                            .await
+                    }
+                    Err(_) => Vec::new(),
+                }
+            },
+            async {
+                match saved_artists {
+                    Ok(page) => {
+                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
+                            .await
+                    }
+                    Err(_) => Vec::new(),
+                }
+            },
+        );
+        if !saved_album_items.is_empty() {
+            personal_shelves.push(PluginHomeShelf {
+                id: "user-albums".into(),
+                title: "Tus álbumes".into(),
+                subtitle: "Álbumes guardados en tu biblioteca".into(),
+                items: saved_album_items
+                    .iter()
+                    .map(|album| PluginSearchItem::Album(map_album(&state, album)))
+                    .collect(),
+                library: true,
+            });
+        }
+        if !saved_playlist_items.is_empty() {
+            personal_shelves.push(PluginHomeShelf {
+                id: "user-playlists".into(),
+                title: "Tus listas".into(),
+                subtitle: "Playlists guardadas en tu biblioteca".into(),
+                items: saved_playlist_items
+                    .iter()
+                    .map(|playlist| PluginSearchItem::Playlist(map_playlist(&state, playlist)))
+                    .collect(),
+                library: true,
+            });
+        }
+        if !saved_track_items.is_empty() {
+            saved_track_seed = saved_track_items.first().map(|track| track.id.clone());
+            let rows = home_track_rows(&state, saved_track_items).await;
+            if !rows.is_empty() {
+                personal_shelves.push(PluginHomeShelf {
+                    id: "user-tracks".into(),
+                    title: "Tus canciones".into(),
+                    subtitle: "Canciones guardadas y Me gusta".into(),
+                    items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+                    library: true,
+                });
+            }
+        }
+        if !saved_artist_items.is_empty() {
+            personal_shelves.push(PluginHomeShelf {
+                id: "user-artists".into(),
+                title: "Tus artistas".into(),
+                subtitle: "Artistas que sigues en YouTube Music".into(),
+                items: saved_artist_items
+                    .iter()
+                    .map(|artist| PluginSearchItem::Artist(map_artist_item(&state, artist)))
+                    .collect(),
+                library: true,
+            });
+        }
+        if let Ok(history) = history {
+            let tracks: Vec<TrackItem> =
+                history.items.into_iter().map(|entry| entry.item).collect();
+            history_seed = tracks.first().map(|track| track.id.clone());
+            if !tracks.is_empty() {
+                let rows = home_track_rows(&state, tracks.into_iter().take(12).collect()).await;
+                if !rows.is_empty() {
+                    history_shelf = Some(PluginHomeShelf {
+                        id: "user-history".into(),
+                        title: "Escuchado recientemente".into(),
+                        subtitle: "Tu historial en YouTube Music".into(),
+                        items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+                        library: false,
+                    });
+                }
             }
         }
         if let Ok(feed) = subscription_feed {
             if !feed.items.is_empty() {
                 let rows =
                     enrich_video_items(&state, feed.items.iter().take(12).cloned().collect()).await;
-                shelves.push(PluginHomeShelf {
-                    id: "user-subscriptions".into(),
-                    title: "Suscripciones".into(),
-                    subtitle: "Novedades de tus canales".into(),
-                    items: rows.into_iter().map(PluginSearchItem::Track).collect(),
-                });
+                if !rows.is_empty() {
+                    discovery_shelves.push(PluginHomeShelf {
+                        id: "user-subscriptions".into(),
+                        title: "Suscripciones".into(),
+                        subtitle: "Novedades de tus canales".into(),
+                        items: rows.into_iter().map(PluginSearchItem::Track).collect(),
+                        library: false,
+                    });
+                }
             }
         }
     }
+
+    let mut shelves = Vec::new();
+    if !music_home_shelves.is_empty() {
+        shelves.extend(music_home_shelves);
+    } else {
+        let mut recommendation_seed = history_seed.or(saved_track_seed).or(guest_seed);
+        if recommendation_seed.is_none() {
+            if let Some(album_id) = first_new_album_id {
+                let query = if state.has_session() {
+                    rp.query().authenticated()
+                } else {
+                    rp.query()
+                };
+                if let Ok(Ok(album)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    query.music_album(album_id.as_str()),
+                )
+                .await
+                {
+                    recommendation_seed = album.tracks.first().map(|track| track.id.clone());
+                }
+            }
+        }
+        if let Some(shelf) =
+            recommendation_shelf(&state, recommendation_seed, state.has_session()).await
+        {
+            shelves.push(shelf);
+        }
+    }
+    shelves.extend(personal_shelves);
+    if let Some(shelf) = history_shelf {
+        shelves.push(shelf);
+    }
+    shelves.extend(discovery_shelves);
 
     if shelves.is_empty() {
         if let Some(message) = first_error {
@@ -2504,6 +3134,8 @@ fn local_media_stream(state: &AppState, filename: &str, prefer_low: bool) -> Res
         headers,
         mime: Some("audio/mp4".to_string()),
         bitrate: Some(if prefer_low { 64 } else { 128 }),
+        loudness_db: None,
+        duration_ms: None,
         expires_at: None,
     }
 }
@@ -2522,6 +3154,8 @@ fn local_audio_stream(state: &AppState, remote_id: &str, meta: &AudioMeta) -> Re
         headers,
         mime: Some(meta.mime.clone()),
         bitrate: meta.bitrate,
+        loudness_db: meta.loudness_db,
+        duration_ms: meta.duration_ms,
         expires_at: None,
     }
 }
@@ -2557,6 +3191,7 @@ impl ProxyTrack {
         Self {
             remote_id: remote_id.to_string(),
             desired_itag: AtomicU32::new(PREFERRED_AUDIO_ITAG),
+            prefer_secondary: AtomicBool::new(false),
             meta: AsyncRwLock::new(None),
             primary: AsyncRwLock::new(None),
             secondary: AsyncRwLock::new(None),
@@ -2574,6 +3209,14 @@ impl ProxyTrack {
         }
         let meta = self.meta.read().await.clone()?;
         Some((primary, meta))
+    }
+
+    async fn has_ready_secondary(&self) -> bool {
+        self.secondary
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(UpstreamStream::is_valid)
     }
 
     async fn ensure_primary(
@@ -2709,7 +3352,7 @@ async fn visionos_visitor_data(state: &AppState) -> Result<String, String> {
     }
     let response = state
         .http
-        .get(YOUTUBE_HOME_URL)
+        .get(MUSIC_HOME_PAGE_URL)
         .header(header::USER_AGENT, NAVIGATION_USER_AGENT)
         .header(
             header::ACCEPT,
@@ -2779,6 +3422,15 @@ fn parse_u64ish(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+fn parse_f32ish(value: Option<&Value>) -> Option<f32> {
+    let parsed = match value? {
+        Value::Number(number) => number.as_f64()? as f32,
+        Value::String(text) => text.trim().parse::<f32>().ok()?,
+        _ => return None,
+    };
+    parsed.is_finite().then_some(parsed)
+}
+
 fn visionos_expires_in_seconds(player: &Value) -> Option<u64> {
     parse_u64ish(player.pointer("/streamingData/expiresInSeconds"))
 }
@@ -2806,6 +3458,8 @@ fn parse_visionos_audio_format(
         .and_then(Value::as_array)
         .ok_or_else(|| "VISIONOS no devolvió formatos adaptativos".to_string())?;
     let expires_in = visionos_expires_in_seconds(player);
+    let fallback_duration_ms = parse_u64ish(player.pointer("/videoDetails/lengthSeconds"))
+        .and_then(|seconds| seconds.checked_mul(1000));
     let mut candidates: Vec<VisionosAudioFormat> = Vec::new();
     for format in formats {
         if format
@@ -2847,6 +3501,8 @@ fn parse_visionos_audio_format(
             .and_then(Value::as_u64)
             .and_then(|bps| u32::try_from(bps / 1000).ok())
             .filter(|value| *value > 0);
+        let loudness_db = parse_f32ish(format.get("loudnessDb"));
+        let duration_ms = parse_u64ish(format.get("approxDurationMs")).or(fallback_duration_ms);
         let expires_unix = parse_expire_param(url.as_str())
             .or_else(|| expires_in.map(|seconds| now.saturating_add(seconds)))
             .unwrap_or_else(|| now.saturating_add(1800))
@@ -2859,6 +3515,8 @@ fn parse_visionos_audio_format(
             mime,
             total_len,
             bitrate,
+            loudness_db,
+            duration_ms,
             itag,
             expires_unix,
         });
@@ -2992,6 +3650,8 @@ async fn resolve_via_visionos(
             total_len,
             mime: format.mime,
             bitrate: format.bitrate,
+            loudness_db: format.loudness_db,
+            duration_ms: format.duration_ms,
         },
     ))
 }
@@ -3105,6 +3765,8 @@ async fn resolve_via_rustypipe(
             total_len,
             mime,
             bitrate: Some((stream.bitrate / 1000).max(1)),
+            loudness_db: stream.loudness_db.filter(|value| value.is_finite()),
+            duration_ms: stream.duration_ms.map(u64::from),
         },
     ))
 }
@@ -3222,6 +3884,16 @@ async fn resolve_via_yt_dlp(
         .and_then(Value::as_f64)
         .filter(|b| *b > 0.0)
         .map(|b| b.round() as u32);
+    let loudness_db = meta
+        .get("loudness")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .map(|value| value as f32);
+    let duration_ms = meta
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|value| *value > 0.0)
+        .map(|value| (value * 1000.0).round() as u64);
     let meta_len = meta
         .get("filesize")
         .and_then(Value::as_u64)
@@ -3253,6 +3925,8 @@ async fn resolve_via_yt_dlp(
             total_len,
             mime,
             bitrate,
+            loudness_db,
+            duration_ms,
         },
     ))
 }
@@ -3348,6 +4022,9 @@ async fn fetch_primary_range(
     match fetch_upstream_range(&state.http, &source, start, end).await {
         Ok(bytes) => Ok(bytes),
         Err(err) if err.refresh => {
+            if track.has_ready_secondary().await {
+                return Err(err.to_string());
+            }
             eprintln!(
                 "audio[{}]: refreshing primary audio URL after {}",
                 track.remote_id, err.message
@@ -3391,6 +4068,9 @@ async fn fetch_audio_chunk(
     end: u64,
 ) -> Result<Vec<u8>, String> {
     let desired_end = end.min(pos.saturating_add(AUDIO_CHUNK_BYTES - 1));
+    if track.prefer_secondary.load(Ordering::Acquire) {
+        return fetch_secondary_range(track, state, pos, desired_end).await;
+    }
     match fetch_primary_range(track, state, pos, desired_end).await {
         Ok(bytes) => Ok(bytes),
         Err(primary_err) => {
@@ -3398,9 +4078,10 @@ async fn fetch_audio_chunk(
                 return Err(primary_err);
             }
             eprintln!(
-                "audio[{}]: primary range {pos}-{desired_end} failed ({primary_err}); falling back to yt-dlp URL",
+                "audio[{}]: primary range {pos}-{desired_end} failed ({primary_err}); switching to yt-dlp fallback for this track",
                 track.remote_id
             );
+            track.prefer_secondary.store(true, Ordering::Release);
             fetch_secondary_range(track, state, pos, desired_end)
                 .await
                 .map_err(|secondary_err| format!("{primary_err}; yt-dlp: {secondary_err}"))
@@ -4769,6 +5450,164 @@ mod tests {
     }
 
     #[test]
+    fn music_home_payload_maps_native_playlists_and_song_mixes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-bridge-home-parse-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let payload = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Throwback jams" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Classic Salsa Hits" }] },
+                                                        "subtitle": { "runs": [{ "text": "Willie Colón, Grupo Niche" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "VLRDCLAK5uy_test",
+                                                                "browseEndpointContextSupportedConfigs": {
+                                                                    "browseEndpointContextMusicConfig": {
+                                                                        "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        "thumbnail": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": {
+                                                                    "thumbnails": [{
+                                                                        "url": "https://lh3.googleusercontent.com/test-playlist",
+                                                                        "width": 512,
+                                                                        "height": 512
+                                                                    }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Song mixes" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "vid-home-1" },
+                                                        "flexColumns": [
+                                                            {
+                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                    "text": { "runs": [{ "text": "Song One" }] }
+                                                                }
+                                                            },
+                                                            {
+                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                    "text": { "runs": [
+                                                                        { "text": "Artist A" },
+                                                                        { "text": " • " },
+                                                                        { "text": "10M plays" }
+                                                                    ] }
+                                                                }
+                                                            },
+                                                            {
+                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                    "text": { "runs": [{ "text": "Album X" }] }
+                                                                }
+                                                            }
+                                                        ],
+                                                        "thumbnail": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": {
+                                                                    "thumbnails": [{
+                                                                        "url": "https://lh3.googleusercontent.com/test-track",
+                                                                        "width": 120,
+                                                                        "height": 120
+                                                                    }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let shelves = parse_music_home_shelves(&state, &payload);
+        assert_eq!(shelves.len(), 2);
+        assert_eq!(shelves[0].title, "Throwback jams");
+        assert!(!shelves[0].library);
+        assert!(matches!(
+            &shelves[0].items[0],
+            PluginSearchItem::Playlist(playlist)
+                if playlist.remote_id == "RDCLAK5uy_test"
+                    && playlist.title == "Classic Salsa Hits"
+        ));
+        assert_eq!(shelves[1].title, "Song mixes");
+        assert!(matches!(
+            &shelves[1].items[0],
+            PluginSearchItem::Track(track)
+                if track.remote_id == "vid-home-1"
+                    && track.title == "Song One"
+                    && track.artists == vec!["Artist A".to_string()]
+                    && track.album == "Album X"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn music_home_cookie_header_reads_youtube_netscape_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-bridge-cookie-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("cookies.txt"),
+            "# Netscape HTTP Cookie File\n\
+             .youtube.com\tTRUE\t/\tTRUE\t0\tPREF\tf6=40000000\n\
+             #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\ttest-sapisid\n\
+             .example.com\tTRUE\t/\tFALSE\t0\tOTHER\tignored\n",
+        )
+        .unwrap();
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let header = cookie_header_from_netscape(&state).unwrap();
+        assert!(header.contains("PREF=f6=40000000"));
+        assert!(header.contains("SAPISID=test-sapisid"));
+        assert!(!header.contains("OTHER"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn auth_status_exposes_web_cookie_capability_separately_from_oauth() {
         let cache = std::env::temp_dir().join(format!(
             "ytm-bridge-auth-test-{}-{}",
@@ -4812,6 +5651,8 @@ mod tests {
                         "mimeType": "audio/webm; codecs=\"opus\"",
                         "bitrate": 160000,
                         "contentLength": "6126038",
+                        "loudnessDb": 9,
+                        "approxDurationMs": "226000",
                         "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=251&expire=1700003600"
                     },
                     {
@@ -4819,6 +5660,8 @@ mod tests {
                         "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
                         "bitrate": 130000,
                         "contentLength": "4931234",
+                        "loudnessDb": 4.14,
+                        "approxDurationMs": "226500",
                         "url": "https://rr2---sn-b.googlevideo.com/videoplayback?itag=140&expire=1700004000"
                     },
                     {
@@ -4842,6 +5685,8 @@ mod tests {
         assert_eq!(selected.mime, "audio/webm");
         assert_eq!(selected.total_len, 6_126_038);
         assert_eq!(selected.bitrate, Some(160));
+        assert_eq!(selected.loudness_db, Some(9.0));
+        assert_eq!(selected.duration_ms, Some(226_000));
         assert_eq!(selected.expires_unix, 1_700_003_600);
 
         let mut without_opus = player.clone();
@@ -4854,6 +5699,8 @@ mod tests {
         assert_eq!(fallback.mime, "audio/mp4");
         assert_eq!(fallback.total_len, 4_931_234);
         assert_eq!(fallback.bitrate, Some(130));
+        assert!((fallback.loudness_db.unwrap() - 4.14).abs() < 1e-5);
+        assert_eq!(fallback.duration_ms, Some(226_500));
         assert_eq!(fallback.expires_unix, 1_700_004_000);
 
         assert!(valid_visionos_audio_url(
@@ -5050,6 +5897,8 @@ mod tests {
             total_len: data.len() as u64,
             mime: "audio/mp4".into(),
             bitrate: Some(130),
+            loudness_db: None,
+            duration_ms: None,
         });
         *track.primary.write().await = Some(UpstreamStream {
             url: primary_url,
@@ -5099,6 +5948,84 @@ mod tests {
         assert_eq!(rebuilt, *data);
         assert_eq!(secondary_hits.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(primary_hits.load(std::sync::atomic::Ordering::Relaxed) > 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_proxy_switches_to_secondary_after_forbidden_primary_range() {
+        let boundary = AUDIO_CHUNK_BYTES;
+        let total_len = boundary as usize + 350_000usize;
+        let data: Arc<Vec<u8>> = Arc::new((0..total_len).map(|idx| (idx % 241) as u8).collect());
+        let (primary_url, primary_hits) =
+            spawn_range_server(Arc::clone(&data), Some(boundary - 1)).await;
+        let (secondary_url, secondary_hits) = spawn_range_server(Arc::clone(&data), None).await;
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-bridge-proxy-fallback-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut state = test_app_state(http, dir.clone());
+        Arc::get_mut(&mut state).unwrap().yt_dlp_bin = Some(PathBuf::from("yt-dlp-test"));
+        let track = Arc::new(ProxyTrack::new("proxy-fallback-test"));
+        *track.meta.write().await = Some(AudioMeta {
+            total_len: data.len() as u64,
+            mime: "audio/mp4".into(),
+            bitrate: Some(130),
+            loudness_db: None,
+            duration_ms: None,
+        });
+        *track.primary.write().await = Some(UpstreamStream {
+            url: primary_url,
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 3600,
+            itag: Some(PREFERRED_AUDIO_ITAG),
+        });
+        *track.secondary.write().await = Some(UpstreamStream {
+            url: secondary_url,
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 3600,
+            itag: Some(PREFERRED_AUDIO_ITAG),
+        });
+
+        let first = fetch_audio_chunk(&track, &state, 0, data.len() as u64 - 1)
+            .await
+            .unwrap();
+        assert_eq!(&first[..], &data[..boundary as usize]);
+        assert!(!track.prefer_secondary.load(Ordering::Acquire));
+
+        let fallback_pos = boundary;
+        let fallback = fetch_audio_chunk(&track, &state, fallback_pos, data.len() as u64 - 1)
+            .await
+            .unwrap();
+        assert!(fallback.len() <= AUDIO_CHUNK_BYTES as usize);
+        assert_eq!(
+            &fallback[..],
+            &data[fallback_pos as usize..fallback_pos as usize + fallback.len()]
+        );
+        assert!(track.prefer_secondary.load(Ordering::Acquire));
+        let primary_after_switch = primary_hits.load(Ordering::Relaxed);
+        let secondary_after_switch = secondary_hits.load(Ordering::Relaxed);
+
+        let repeat = fetch_audio_chunk(&track, &state, fallback_pos, data.len() as u64 - 1)
+            .await
+            .unwrap();
+        assert_eq!(repeat, fallback);
+        assert_eq!(
+            primary_hits.load(Ordering::Relaxed),
+            primary_after_switch,
+            "primary must not be probed again after switching to secondary"
+        );
+        assert!(
+            secondary_hits.load(Ordering::Relaxed) > secondary_after_switch,
+            "subsequent ranges should go straight to the secondary stream"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
