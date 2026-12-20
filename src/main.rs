@@ -1,5 +1,6 @@
 //! External YouTube Music sidecar for Ciacco v5 (HTTP plugin runtime).
 
+mod home_budget;
 mod public_cache;
 
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use tokio_util::io::ReaderStream;
 
+use home_budget::HomeEnrichmentBudget;
 use public_cache::PublicResponses;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -96,7 +98,7 @@ const LIBRARY_SHELF_LIMIT: usize = 100;
 const LIBRARY_SHELF_BUDGET: Duration = Duration::from_millis(1200);
 const HOME_RADIO_LIMIT: usize = 24;
 const HOME_RADIO_TIMEOUT: Duration = Duration::from_secs(4);
-const HOME_TRACK_DETAILS_BUDGET: Duration = Duration::from_millis(700);
+const HOME_ENRICHMENT_BUDGET: Duration = Duration::from_millis(700);
 const MUSIC_HOME_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const WEB_REMIX_CLIENT_VERSION: &str = "1.20241216.01.00";
 const MUSIC_HOME_TIMEOUT: Duration = Duration::from_secs(6);
@@ -1996,26 +1998,40 @@ async fn fetch_music_home_shelves(state: &Arc<AppState>) -> Vec<PluginHomeShelf>
     parse_music_home_shelves(state, &payload)
 }
 
-async fn home_track_rows(state: &Arc<AppState>, items: Vec<TrackItem>) -> Vec<PluginTrack> {
-    let fallback = fallback_track_rows(state, &items, "");
+async fn home_track_rows(
+    state: &Arc<AppState>,
+    items: Vec<TrackItem>,
+    budget: HomeEnrichmentBudget,
+) -> Vec<PluginTrack> {
     if items.is_empty() {
-        return fallback;
+        return Vec::new();
     }
-    match tokio::time::timeout(
-        HOME_TRACK_DETAILS_BUDGET,
-        enrich_track_items(state, items, ""),
-    )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(_) => fallback,
-    }
+    budget
+        .enrich_or(
+            || enrich_track_items(state, items.clone(), ""),
+            || fallback_track_rows(state, &items, ""),
+        )
+        .await
+}
+
+async fn home_video_rows(
+    state: &Arc<AppState>,
+    items: Vec<VideoItem>,
+    budget: HomeEnrichmentBudget,
+) -> Vec<PluginTrack> {
+    budget
+        .enrich_or(
+            || enrich_video_items(state, items.clone()),
+            || items.iter().map(|video| map_video(state, video)).collect(),
+        )
+        .await
 }
 
 async fn recommendation_shelf(
     state: &Arc<AppState>,
     seed_id: Option<String>,
     authenticated: bool,
+    enrichment_budget: HomeEnrichmentBudget,
 ) -> Option<PluginHomeShelf> {
     let seed_id = seed_id?;
     let query = if authenticated {
@@ -2041,7 +2057,7 @@ async fn recommendation_shelf(
     if tracks.is_empty() {
         return None;
     }
-    let rows = home_track_rows(state, tracks).await;
+    let rows = home_track_rows(state, tracks, enrichment_budget).await;
     if rows.is_empty() {
         return None;
     }
@@ -2091,6 +2107,8 @@ async fn home(
         auth_queries,
         fetch_music_home_shelves(&state),
     );
+    // Limit only optional details, never the native or fallback shelf fetches.
+    let enrichment_budget = HomeEnrichmentBudget::new(HOME_ENRICHMENT_BUDGET);
     let mut discovery_shelves = Vec::new();
     let mut first_error: Option<String> = None;
     let mut guest_seed: Option<String> = None;
@@ -2102,9 +2120,12 @@ async fn home(
                 guest_seed.get_or_insert_with(|| track.id.clone());
             }
             if !charts.top_tracks.is_empty() {
-                let rows =
-                    home_track_rows(&state, charts.top_tracks.iter().take(12).cloned().collect())
-                        .await;
+                let rows = home_track_rows(
+                    &state,
+                    charts.top_tracks.iter().take(12).cloned().collect(),
+                    enrichment_budget,
+                )
+                .await;
                 discovery_shelves.push(PluginHomeShelf {
                     id: "charts-top".into(),
                     title: "Éxitos ahora".into(),
@@ -2117,6 +2138,7 @@ async fn home(
                 let rows = home_track_rows(
                     &state,
                     charts.trending_tracks.iter().take(12).cloned().collect(),
+                    enrichment_budget,
                 )
                 .await;
                 discovery_shelves.push(PluginHomeShelf {
@@ -2187,7 +2209,12 @@ async fn home(
                 guest_seed.get_or_insert_with(|| video.id.clone());
             }
             if !videos.is_empty() {
-                let rows = home_track_rows(&state, videos.iter().take(12).cloned().collect()).await;
+                let rows = home_track_rows(
+                    &state,
+                    videos.iter().take(12).cloned().collect(),
+                    enrichment_budget,
+                )
+                .await;
                 discovery_shelves.push(PluginHomeShelf {
                     id: "new-videos".into(),
                     title: "Nuevos videos".into(),
@@ -2280,7 +2307,7 @@ async fn home(
         }
         if !saved_track_items.is_empty() {
             saved_track_seed = saved_track_items.first().map(|track| track.id.clone());
-            let rows = home_track_rows(&state, saved_track_items).await;
+            let rows = home_track_rows(&state, saved_track_items, enrichment_budget).await;
             if !rows.is_empty() {
                 personal_shelves.push(PluginHomeShelf {
                     id: "user-tracks".into(),
@@ -2308,7 +2335,12 @@ async fn home(
                 history.items.into_iter().map(|entry| entry.item).collect();
             history_seed = tracks.first().map(|track| track.id.clone());
             if !tracks.is_empty() {
-                let rows = home_track_rows(&state, tracks.into_iter().take(12).collect()).await;
+                let rows = home_track_rows(
+                    &state,
+                    tracks.into_iter().take(12).collect(),
+                    enrichment_budget,
+                )
+                .await;
                 if !rows.is_empty() {
                     history_shelf = Some(PluginHomeShelf {
                         id: "user-history".into(),
@@ -2322,8 +2354,12 @@ async fn home(
         }
         if let Ok(feed) = subscription_feed {
             if !feed.items.is_empty() {
-                let rows =
-                    enrich_video_items(&state, feed.items.iter().take(12).cloned().collect()).await;
+                let rows = home_video_rows(
+                    &state,
+                    feed.items.iter().take(12).cloned().collect(),
+                    enrichment_budget,
+                )
+                .await;
                 if !rows.is_empty() {
                     discovery_shelves.push(PluginHomeShelf {
                         id: "user-subscriptions".into(),
@@ -2359,8 +2395,13 @@ async fn home(
                 }
             }
         }
-        if let Some(shelf) =
-            recommendation_shelf(&state, recommendation_seed, state.has_session()).await
+        if let Some(shelf) = recommendation_shelf(
+            &state,
+            recommendation_seed,
+            state.has_session(),
+            enrichment_budget,
+        )
+        .await
         {
             shelves.push(shelf);
         }
@@ -5440,8 +5481,8 @@ mod tests {
         assert_eq!(parse_expire_param("https://example.com/x"), None);
     }
 
-    #[test]
-    fn mapping_never_invents_youtube_music_metadata() {
+    #[tokio::test]
+    async fn mapping_never_invents_youtube_music_metadata() {
         let cache_dir = std::env::temp_dir().join(format!(
             "ytm-bridge-metadata-test-{}-{}",
             std::process::id(),
@@ -5533,6 +5574,30 @@ mod tests {
         let mapped = map_video(&state, &channel_video);
         assert_eq!(mapped.album, "");
         assert_eq!(mapped.artists, vec!["Canal real"]);
+
+        // A spent Home budget keeps the source rows in their original order;
+        // a field not supplied by a provider stays empty rather than fabricated.
+        let spent = HomeEnrichmentBudget::new(Duration::ZERO);
+        let catalog = home_track_rows(&state, vec![rich_track, track], spent).await;
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog[0].remote_id, "rich-track");
+        assert_eq!(catalog[0].title, "Tema real");
+        assert_eq!(catalog[0].artists, ["Artista real"]);
+        assert_eq!(catalog[0].album, "Album real");
+        assert_eq!(catalog[0].duration_ms, 200_000);
+        assert_eq!(catalog[1].remote_id, "track-id");
+        assert_eq!(catalog[1].title, "Tema sin album");
+        assert_eq!(catalog[1].album, "");
+        assert!(catalog[1].artwork_url.is_none());
+
+        let subscriptions = home_video_rows(&state, vec![channel_video, video], spent).await;
+        assert_eq!(subscriptions.len(), 2);
+        assert_eq!(subscriptions[0].remote_id, "video-channel");
+        assert_eq!(subscriptions[0].artists, ["Canal real"]);
+        assert_eq!(subscriptions[0].duration_ms, 95_000);
+        assert_eq!(subscriptions[1].remote_id, "video-id");
+        assert_eq!(subscriptions[1].title, "Videoclip");
+        assert!(subscriptions[1].artists.is_empty());
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
