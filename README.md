@@ -108,6 +108,8 @@ Todos requieren `Authorization: Bearer <token>` salvo `/v1/health`.
 - `GET /v1/albums/{id}`
 - `GET /v1/playlists/{id}` — recorre continuaciones (tope 200 páginas / 10 s) y marca `incomplete: true` si se corta; conserva lo importado
 - `GET /v1/artists/{id}` — pistas, álbumes, playlists, artistas similares, radio y descripción
+- `GET /v1/artists/{id}/tracks?page=0` — canciones por ID de artista, sin iniciar sesión en YouTube. Sigue la lista de canciones que el propio perfil publica, con continuaciones reales: `{ tracks, nextPage, coverage, incomplete }`. Usa `nextPage` mientras esté presente; `coverage: "popular"` significa que el perfil no publicó una lista de canciones y solo se devuelven las populares. `incomplete: true` indica ese caso o que se alcanzó el límite de páginas (0–50). No es un inventario de todas las grabaciones que existen en YouTube.
+  Ciacco activa esta ruta con la capacidad opcional `artist_tracks`. El manifiesto publicado de 0.5.4 sigue apuntando a su binario original y no debe anunciarla. Para una nueva versión, recompila el bridge Windows en Release, regenera el paquete y su manifiesto con `artist_tracks`, las nuevas URLs y las sumas SHA-256 de los artefactos correspondientes; actualiza el registro con la misma versión y la suma del paquete. Comprueba la ruta de catálogo en invitado antes de publicar.
 - `GET /v1/radio/{track|artist|playlist}/{id}`
 - `GET /v1/related/{id}`
 - `GET /v1/lyrics/{id}`

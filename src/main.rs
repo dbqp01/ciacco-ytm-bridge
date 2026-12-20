@@ -36,6 +36,7 @@ const PLUGIN_ID: &str = "ytm-bridge";
 const MANIFEST_ORIGIN: &str = "http://127.0.0.1:47910";
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_PAGE: u32 = 50;
+const ARTIST_TRACKS_TIME_BUDGET: Duration = Duration::from_secs(8);
 const MAX_PLAYLIST_PAGES: usize = 200;
 const PLAYLIST_TIME_BUDGET: Duration = Duration::from_secs(10);
 const AUDIO_CHUNK_BYTES: u64 = 256 * 1024;
@@ -469,6 +470,22 @@ struct PluginPlaylistsPage {
 struct PluginTracksPage {
     tracks: Vec<PluginTrack>,
     next_page: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ArtistTracksCoverage {
+    Published,
+    Popular,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginArtistTracksPage {
+    tracks: Vec<PluginTrack>,
+    next_page: Option<u32>,
+    coverage: ArtistTracksCoverage,
+    incomplete: bool,
 }
 
 #[derive(Serialize)]
@@ -2845,6 +2862,89 @@ async fn get_artist(
     })))
 }
 
+fn artist_tracks_playlist_id(raw: Option<&str>) -> Result<Option<&str>, String> {
+    raw.map(|id| {
+        // Artist page links use browse IDs, but music_playlist expects a playlist ID.
+        let id = id.trim();
+        sanitize_remote_id(id.strip_prefix("VL").unwrap_or(id))
+            .ok_or_else(|| "Invalid published artist tracks playlist ID".to_string())
+    })
+    .transpose()
+}
+
+fn artist_tracks_continuation(
+    coverage: ArtistTracksCoverage,
+    next_page: Option<u32>,
+) -> (Option<u32>, bool) {
+    if coverage == ArtistTracksCoverage::Popular {
+        return (None, true);
+    }
+    let bounded = next_page.filter(|page| *page <= MAX_PAGE);
+    (bounded, next_page != bounded)
+}
+
+async fn get_artist_tracks(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<PageParams>,
+) -> Result<Json<PluginArtistTracksPage>, ApiError> {
+    check_auth(&state, &headers)?;
+    let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid artist id"))?;
+    if params.page > MAX_PAGE {
+        return Err(ApiError::bad_request("Artist tracks page out of range"));
+    }
+
+    let mut coverage = ArtistTracksCoverage::Published;
+    let (tracks, next_page) = tokio::time::timeout(
+        ARTIST_TRACKS_TIME_BUDGET,
+        paginated_page::<TrackItem, _, _>(
+            &state,
+            format!("artist:tracks:{id}"),
+            params.page,
+            false,
+            || async {
+                // Public metadata only. Do not use the account session or search by name.
+                let artist = state
+                    .rp
+                    .query()
+                    .music_artist(id, false)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let Some(playlist_id) =
+                    artist_tracks_playlist_id(artist.tracks_playlist_id.as_deref())?
+                else {
+                    coverage = ArtistTracksCoverage::Popular;
+                    let mut popular = Paginator::default();
+                    popular.items = artist.tracks;
+                    return Ok(popular);
+                };
+                state
+                    .rp
+                    .query()
+                    .music_playlist(playlist_id)
+                    .await
+                    .map(|playlist| playlist.tracks)
+                    .map_err(|err| err.to_string())
+            },
+        ),
+    )
+    .await
+    .map_err(|_| ApiError::bad_gateway("Artist tracks request timed out"))??;
+    let (next_page, incomplete) = artist_tracks_continuation(coverage, next_page);
+    // List metadata is sufficient; do not issue one enrichment request per song.
+    let tracks = tracks
+        .iter()
+        .map(|track| map_track(&state, track, ""))
+        .collect();
+    Ok(Json(PluginArtistTracksPage {
+        tracks,
+        next_page,
+        coverage,
+        incomplete,
+    }))
+}
+
 async fn get_radio(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5094,6 +5194,7 @@ async fn main() {
         .route("/v1/albums/{id}", get(get_album))
         .route("/v1/playlists/{id}", get(get_playlist))
         .route("/v1/artists/{id}", get(get_artist))
+        .route("/v1/artists/{id}/tracks", get(get_artist_tracks))
         .route("/v1/radio/{kind}/{id}", get(get_radio))
         .route("/v1/related/{id}", get(get_related))
         .route("/v1/lyrics/{id}", get(get_lyrics))
@@ -5152,6 +5253,57 @@ mod tests {
             .expect("bearerToken field");
         assert_eq!(token["required"], false);
         assert_eq!(token["secret"], true);
+    }
+
+    #[test]
+    fn artist_tracks_uses_the_published_playlist_id() {
+        assert_eq!(
+            artist_tracks_playlist_id(Some("VLOLAK5uy_artist")),
+            Ok(Some("OLAK5uy_artist"))
+        );
+        assert_eq!(
+            artist_tracks_playlist_id(Some("OLAK5uy_artist")),
+            Ok(Some("OLAK5uy_artist"))
+        );
+        assert_eq!(artist_tracks_playlist_id(None), Ok(None));
+        assert!(artist_tracks_playlist_id(Some("VL")).is_err());
+        assert!(artist_tracks_playlist_id(Some("https://example.org/playlist")).is_err());
+    }
+
+    #[test]
+    fn artist_tracks_distinguishes_available_continuations_from_a_partial_list() {
+        assert_eq!(
+            artist_tracks_continuation(ArtistTracksCoverage::Published, Some(1)),
+            (Some(1), false)
+        );
+        assert_eq!(
+            artist_tracks_continuation(ArtistTracksCoverage::Published, None),
+            (None, false)
+        );
+        assert_eq!(
+            artist_tracks_continuation(ArtistTracksCoverage::Published, Some(MAX_PAGE + 1)),
+            (None, true)
+        );
+        assert_eq!(
+            artist_tracks_continuation(ArtistTracksCoverage::Popular, None),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn artist_tracks_response_uses_the_versioned_route_contract() {
+        let result = PluginArtistTracksPage {
+            tracks: Vec::new(),
+            next_page: Some(2),
+            coverage: ArtistTracksCoverage::Published,
+            incomplete: false,
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({
+                "tracks": [], "nextPage": 2, "coverage": "published", "incomplete": false,
+            })
+        );
     }
 
     #[test]
