@@ -5226,6 +5226,7 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(include_str!("../plugin/manifest.json")).unwrap();
         assert_eq!(manifest["id"], "ytm-bridge");
+        assert_eq!(manifest["version"], VERSION);
         assert_eq!(manifest["runtime"], "http");
         assert_eq!(manifest["allowLocalhost"], true);
         assert_eq!(manifest["license"], "GPL-3.0-or-later");
@@ -5235,6 +5236,7 @@ mod tests {
             "home",
             "health",
             "search",
+            "artist_tracks",
             "lyrics",
             "stream",
             "download",
