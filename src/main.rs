@@ -1,5 +1,7 @@
 //! External YouTube Music sidecar for Ciacco v5 (HTTP plugin runtime).
 
+mod public_cache;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::SeekFrom;
@@ -31,11 +33,18 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use tokio_util::io::ReaderStream;
 
+use public_cache::PublicResponses;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PLUGIN_ID: &str = "ytm-bridge";
 const MANIFEST_ORIGIN: &str = "http://127.0.0.1:47910";
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_PAGE: u32 = 50;
+const ARTIST_TRACKS_CACHE_TTL: Duration = Duration::from_secs(90);
+const ARTIST_TRACKS_CACHE_CAP: usize = 32;
+const LYRICS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const LYRICS_CACHE_CAP: usize = 64;
+const LYRICS_CACHE_MAX_TEXT_BYTES: usize = 64 * 1024;
 const ARTIST_TRACKS_TIME_BUDGET: Duration = Duration::from_secs(8);
 const MAX_PLAYLIST_PAGES: usize = 200;
 const PLAYLIST_TIME_BUDGET: Duration = Duration::from_secs(10);
@@ -107,6 +116,8 @@ struct AppState {
     bind_addr: SocketAddr,
     audio_tracks: Mutex<HashMap<String, CachedAudioTrack>>,
     page_cache: Mutex<HashMap<String, PageChain>>,
+    public_artist_tracks: PublicResponses<CachedArtistTracks>,
+    public_lyrics: PublicResponses<Value>,
     search_cache: Mutex<HashMap<String, CachedSearch>>,
     home_cache: Mutex<Option<CachedHome>>,
     artwork_urls: Mutex<HashMap<String, String>>,
@@ -317,10 +328,24 @@ struct PageCursor {
     authenticated: bool,
 }
 
+static PAGE_CHAIN_REVISION: AtomicU64 = AtomicU64::new(0);
+
 struct PageChain {
     /// `cursors[i]` fetches page `i + 1`; `None` means the chain is exhausted.
     cursors: Vec<Option<PageCursor>>,
     updated: Instant,
+    // Response cache link: a sequence counter, not a copy of any cursor.
+    revision: u64,
+}
+
+impl PageChain {
+    fn new(cursors: Vec<Option<PageCursor>>) -> Self {
+        Self {
+            cursors,
+            updated: Instant::now(),
+            revision: PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
 }
 
 struct ApiError {
@@ -479,13 +504,26 @@ enum ArtistTracksCoverage {
     Popular,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginArtistTracksPage {
     tracks: Vec<PluginTrack>,
     next_page: Option<u32>,
     coverage: ArtistTracksCoverage,
     incomplete: bool,
+}
+
+#[derive(Clone)]
+struct CachedArtistTracks {
+    response: PluginArtistTracksPage,
+    chain_revision: Option<u64>,
+}
+
+impl CachedArtistTracks {
+    fn matches_chain(&self, state: &AppState, key: &str, page: u32) -> bool {
+        self.chain_revision
+            .is_some_and(|revision| Some(revision) == artist_page_revision(state, key, page))
+    }
 }
 
 #[derive(Serialize)]
@@ -1479,13 +1517,7 @@ fn store_chain(state: &AppState, key: String, cursors: Vec<Option<PageCursor>>) 
     if cache.len() >= PAGE_CACHE_CAP && !cache.contains_key(&key) {
         cache.clear();
     }
-    cache.insert(
-        key,
-        PageChain {
-            cursors,
-            updated: Instant::now(),
-        },
-    );
+    cache.insert(key, PageChain::new(cursors));
 }
 
 /// Fetches page `page` (0-based) of a YTM paginator, caching continuation cursors
@@ -1530,14 +1562,15 @@ where
             let has_more = next_cursor.is_some();
             {
                 let mut cache = state.page_cache.lock().unwrap();
-                let entry = cache.entry(key).or_insert_with(|| PageChain {
-                    cursors: Vec::new(),
-                    updated: Instant::now(),
-                });
+                let entry = cache
+                    .entry(key)
+                    .or_insert_with(|| PageChain::new(Vec::new()));
                 if entry.cursors.len() == page as usize {
                     entry.cursors.push(next_cursor);
                 } else if entry.cursors.len() > page as usize {
                     entry.cursors[page as usize] = next_cursor;
+                    // Replaying a page can replace the cursor used by a later cached page.
+                    entry.revision = PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed);
                 }
                 entry.updated = Instant::now();
             }
@@ -2895,54 +2928,79 @@ async fn get_artist_tracks(
         return Err(ApiError::bad_request("Artist tracks page out of range"));
     }
 
-    let mut coverage = ArtistTracksCoverage::Published;
-    let (tracks, next_page) = tokio::time::timeout(
+    let page = params.page;
+    let chain_key = format!("artist:tracks:{id}");
+    let cached = tokio::time::timeout(
         ARTIST_TRACKS_TIME_BUDGET,
-        paginated_page::<TrackItem, _, _>(
-            &state,
-            format!("artist:tracks:{id}"),
-            params.page,
-            false,
-            || async {
-                // Public metadata only. Do not use the account session or search by name.
-                let artist = state
-                    .rp
-                    .query()
-                    .music_artist(id, false)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                let Some(playlist_id) =
-                    artist_tracks_playlist_id(artist.tracks_playlist_id.as_deref())?
-                else {
-                    coverage = ArtistTracksCoverage::Popular;
-                    let mut popular = Paginator::default();
-                    popular.items = artist.tracks;
-                    return Ok(popular);
-                };
-                state
-                    .rp
-                    .query()
-                    .music_playlist(playlist_id)
-                    .await
-                    .map(|playlist| playlist.tracks)
-                    .map_err(|err| err.to_string())
-            },
+        state.public_artist_tracks.get_or_load(
+            format!("{id}/{page}"),
+            id,
+            |entry| entry.matches_chain(&state, &chain_key, page),
+            || fetch_public_artist_tracks(&state, id, &chain_key, page),
         ),
     )
     .await
     .map_err(|_| ApiError::bad_gateway("Artist tracks request timed out"))??;
+    Ok(Json(cached.response))
+}
+
+fn artist_page_revision(state: &AppState, key: &str, page: u32) -> Option<u64> {
+    state
+        .page_cache
+        .lock()
+        .unwrap()
+        .get(key)
+        .filter(|chain| {
+            chain.updated.elapsed() <= PAGE_CACHE_TTL && chain.cursors.get(page as usize).is_some()
+        })
+        .map(|chain| chain.revision)
+}
+
+async fn fetch_public_artist_tracks(
+    state: &AppState,
+    id: &str,
+    chain_key: &str,
+    page: u32,
+) -> Result<CachedArtistTracks, ApiError> {
+    let mut coverage = ArtistTracksCoverage::Published;
+    let (tracks, next_page) =
+        paginated_page::<TrackItem, _, _>(state, chain_key.to_owned(), page, false, || async {
+            // Always public, even if the player has connected a YouTube account.
+            let query = state.rp.query().unauthenticated();
+            let artist = query
+                .music_artist(id, false)
+                .await
+                .map_err(|err| err.to_string())?;
+            let Some(playlist_id) =
+                artist_tracks_playlist_id(artist.tracks_playlist_id.as_deref())?
+            else {
+                coverage = ArtistTracksCoverage::Popular;
+                let mut popular = Paginator::default();
+                popular.items = artist.tracks;
+                return Ok(popular);
+            };
+            query
+                .music_playlist(playlist_id)
+                .await
+                .map(|playlist| playlist.tracks)
+                .map_err(|err| err.to_string())
+        })
+        .await?;
     let (next_page, incomplete) = artist_tracks_continuation(coverage, next_page);
     // List metadata is sufficient; do not issue one enrichment request per song.
     let tracks = tracks
         .iter()
-        .map(|track| map_track(&state, track, ""))
+        .map(|track| map_track(state, track, ""))
         .collect();
-    Ok(Json(PluginArtistTracksPage {
-        tracks,
-        next_page,
-        coverage,
-        incomplete,
-    }))
+    Ok(CachedArtistTracks {
+        response: PluginArtistTracksPage {
+            tracks,
+            next_page,
+            coverage,
+            incomplete,
+        },
+        chain_revision: artist_page_revision(state, chain_key, page),
+    })
 }
 
 async fn get_radio(
@@ -3067,22 +3125,36 @@ async fn get_lyrics(
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&state, &headers)?;
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid track id"))?;
-    let query = state.rp.query();
-    let details = query
-        .music_details(id)
-        .await
-        .map_err(ApiError::bad_gateway)?;
-    let lyrics_id = details
-        .lyrics_id
-        .ok_or_else(|| ApiError::not_found("Track has no lyrics"))?;
-    let lyrics = query
-        .music_lyrics(lyrics_id.as_str())
-        .await
-        .map_err(ApiError::bad_gateway)?;
-    Ok(Json(json!({
-        "body": lyrics.body,
-        "footer": lyrics.footer,
-    })))
+    let response = state
+        .public_lyrics
+        .get_or_load(id.to_owned(), id, lyrics_fit_cache, || async {
+            // Unlike account collections, lyrics are always fetched as a guest.
+            let query = state.rp.query().unauthenticated();
+            let details = query
+                .music_details(id)
+                .await
+                .map_err(ApiError::bad_gateway)?;
+            let lyrics_id = details
+                .lyrics_id
+                .ok_or_else(|| ApiError::not_found("Track has no lyrics"))?;
+            let lyrics = query
+                .music_lyrics(lyrics_id.as_str())
+                .await
+                .map_err(ApiError::bad_gateway)?;
+            Ok::<_, ApiError>(json!({
+                "body": lyrics.body,
+                "footer": lyrics.footer,
+            }))
+        })
+        .await?;
+    Ok(Json(response))
+}
+
+fn lyrics_fit_cache(value: &Value) -> bool {
+    let body = value.get("body").and_then(Value::as_str).unwrap_or("");
+    let footer = value.get("footer").and_then(Value::as_str).unwrap_or("");
+    !body.trim().is_empty()
+        && body.len().saturating_add(footer.len()) <= LYRICS_CACHE_MAX_TEXT_BYTES
 }
 
 async fn user_playlists(
@@ -5170,6 +5242,11 @@ async fn main() {
         bind_addr,
         audio_tracks: Mutex::new(HashMap::new()),
         page_cache: Mutex::new(HashMap::new()),
+        public_artist_tracks: PublicResponses::new(
+            ARTIST_TRACKS_CACHE_TTL,
+            ARTIST_TRACKS_CACHE_CAP,
+        ),
+        public_lyrics: PublicResponses::new(LYRICS_CACHE_TTL, LYRICS_CACHE_CAP),
         search_cache: Mutex::new(HashMap::new()),
         home_cache: Mutex::new(None),
         artwork_urls: Mutex::new(HashMap::new()),
@@ -5577,6 +5654,11 @@ mod tests {
             bind_addr: "127.0.0.1:47910".parse().unwrap(),
             audio_tracks: Mutex::new(HashMap::new()),
             page_cache: Mutex::new(HashMap::new()),
+            public_artist_tracks: PublicResponses::new(
+                ARTIST_TRACKS_CACHE_TTL,
+                ARTIST_TRACKS_CACHE_CAP,
+            ),
+            public_lyrics: PublicResponses::new(LYRICS_CACHE_TTL, LYRICS_CACHE_CAP),
             search_cache: Mutex::new(HashMap::new()),
             home_cache: Mutex::new(None),
             artwork_urls: Mutex::new(HashMap::new()),
@@ -5585,6 +5667,97 @@ mod tests {
             visitor: AsyncMutex::new(None),
             track_details_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    #[tokio::test]
+    async fn public_cache_hits_require_auth_and_artist_pages_follow_the_live_chain() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = temp.join(format!(
+            "ytm-bridge-public-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let id = "fixture";
+        let key = "artist:tracks:fixture";
+        store_chain(&state, key.to_owned(), vec![None]);
+        let page = CachedArtistTracks {
+            response: PluginArtistTracksPage {
+                tracks: vec![],
+                next_page: None,
+                coverage: ArtistTracksCoverage::Popular,
+                incomplete: true,
+            },
+            chain_revision: artist_page_revision(&state, key, 0),
+        };
+        assert!(page.matches_chain(&state, key, 0));
+        assert!(!page.matches_chain(&state, key, 1));
+        state
+            .public_artist_tracks
+            .get_or_load(
+                "fixture/0".into(),
+                id,
+                |entry| entry.matches_chain(&state, key, 0),
+                || async { Ok::<_, ()>(page.clone()) },
+            )
+            .await
+            .unwrap();
+        state
+            .public_lyrics
+            .get_or_load(id.into(), id, lyrics_fit_cache, || async {
+                Ok::<_, ()>(json!({"body": "fixture", "footer": null}))
+            })
+            .await
+            .unwrap();
+
+        // Both entries are populated. Neither handler may use the cache before auth.
+        assert!(matches!(get_artist_tracks(
+            State(state.clone()), HeaderMap::new(), AxumPath(id.into()), Query(PageParams {page:0})
+        ).await, Err(err) if err.status == StatusCode::UNAUTHORIZED));
+        assert!(matches!(get_lyrics(
+            State(state.clone()), HeaderMap::new(), AxumPath(id.into())
+        ).await, Err(err) if err.status == StatusCode::UNAUTHORIZED));
+
+        store_chain(&state, key.to_owned(), vec![None]);
+        assert!(!page.matches_chain(&state, key, 0));
+        let retry = state
+            .public_artist_tracks
+            .get_or_load(
+                "fixture/0".into(),
+                id,
+                |entry| entry.matches_chain(&state, key, 0),
+                || async { Err("previous response must not hide this failure") },
+            )
+            .await;
+        assert!(matches!(
+            retry,
+            Err("previous response must not hide this failure")
+        ));
+        state.page_cache.lock().unwrap().clear();
+        assert!(artist_page_revision(&state, key, 0).is_none());
+        drop(state);
+        if dir
+            .canonicalize()
+            .is_ok_and(|resolved| resolved.parent() == Some(temp.as_path()))
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn lyrics_memo_does_not_keep_blank_or_oversized_payloads() {
+        assert!(lyrics_fit_cache(
+            &json!({"body": "fixture", "footer": null})
+        ));
+        assert!(!lyrics_fit_cache(
+            &json!({"body": "  ", "footer": "fixture"})
+        ));
+        assert!(!lyrics_fit_cache(
+            &json!({"body": "x".repeat(LYRICS_CACHE_MAX_TEXT_BYTES), "footer": "!"})
+        ));
     }
 
     #[test]
