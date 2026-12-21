@@ -1,6 +1,7 @@
 //! External YouTube Music sidecar for Ciacco v5 (HTTP plugin runtime).
 
 mod home_budget;
+mod home_progress;
 mod public_cache;
 
 use std::collections::HashMap;
@@ -35,10 +36,11 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use tokio_util::io::ReaderStream;
 
 use home_budget::HomeEnrichmentBudget;
+use home_progress::{DeferredHomeTracks, PreparedHome};
 use public_cache::PublicResponses;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PLUGIN_ID: &str = "ytm-bridge";
+const PLUGIN_ID: &str = "yt-music";
 const MANIFEST_ORIGIN: &str = "http://127.0.0.1:47910";
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_PAGE: u32 = 50;
@@ -122,6 +124,8 @@ struct AppState {
     public_lyrics: PublicResponses<Value>,
     search_cache: Mutex<HashMap<String, CachedSearch>>,
     home_cache: Mutex<Option<CachedHome>>,
+    home_progress_enabled: bool,
+    home_progress_cache: Mutex<Option<(u64, CachedHome)>>,
     artwork_urls: Mutex<HashMap<String, String>>,
     artwork_memory: Mutex<HashMap<String, CachedArtwork>>,
     artwork_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -1272,11 +1276,15 @@ async fn fetch_track_details_cached(state: &AppState, id: &str) -> Option<TrackI
     if let Some(cached) = track_details_cache_get(state, id) {
         return cached;
     }
-    let fetched = tokio::time::timeout(TRACK_DETAILS_TIMEOUT, state.rp.query().music_details(id))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|details| details.track);
+    // This in-memory cache is shared by public discovery and account-mode Home.
+    let fetched = tokio::time::timeout(
+        TRACK_DETAILS_TIMEOUT,
+        state.rp.query().unauthenticated().music_details(id),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|details| details.track);
     track_details_cache_put(state, id, fetched.clone());
     fetched
 }
@@ -1755,6 +1763,10 @@ fn clear_personalized_caches(state: &AppState) {
         .home_cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *state
+        .home_progress_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     state
         .page_cache
         .lock()
@@ -1937,8 +1949,9 @@ async fn collect_home_paginator<T: FromYtItem + Send>(
     items
 }
 
-async fn fetch_music_home_shelves(state: &Arc<AppState>) -> Vec<PluginHomeShelf> {
-    let visitor = match state.rp.query().get_visitor_data(false).await {
+async fn fetch_music_home_shelves(state: &Arc<AppState>, guest_only: bool) -> Vec<PluginHomeShelf> {
+    let query = home_catalog_query(&state.rp, guest_only);
+    let visitor = match query.get_visitor_data(false).await {
         Ok(value) if !value.is_empty() => value,
         _ => visionos_visitor_data(state).await.unwrap_or_default(),
     };
@@ -1962,7 +1975,7 @@ async fn fetch_music_home_shelves(state: &Arc<AppState>) -> Vec<PluginHomeShelf>
         },
         "browseId": "FEmusic_home",
     });
-    let cookie = if state.has_cookie() {
+    let cookie = if !guest_only && state.has_cookie() {
         cookie_header_from_netscape(state)
     } else {
         None
@@ -2027,6 +2040,24 @@ async fn home_video_rows(
         .await
 }
 
+async fn home_discovery_track_rows(
+    state: &Arc<AppState>,
+    items: Vec<TrackItem>,
+    budget: HomeEnrichmentBudget,
+    shelf_id: &'static str,
+    deferred: &mut Option<Vec<DeferredHomeTracks>>,
+) -> Vec<PluginTrack> {
+    if let Some(deferred) = deferred {
+        let rows = fallback_track_rows(state, &items, "");
+        if items.iter().any(track_item_needs_details) {
+            deferred.push(DeferredHomeTracks { shelf_id, items });
+        }
+        rows
+    } else {
+        home_track_rows(state, items, budget).await
+    }
+}
+
 async fn recommendation_shelf(
     state: &Arc<AppState>,
     seed_id: Option<String>,
@@ -2037,7 +2068,7 @@ async fn recommendation_shelf(
     let query = if authenticated {
         state.rp.query().authenticated()
     } else {
-        state.rp.query()
+        state.rp.query().unauthenticated()
     };
     let radio = tokio::time::timeout(
         HOME_RADIO_TIMEOUT,
@@ -2078,9 +2109,26 @@ async fn home(
     if let Some(feed) = home_cache_get(&state) {
         return Ok(Json(feed));
     }
+    let prepared = build_home(Arc::clone(&state), false).await?;
+    home_cache_put(&state, &prepared.feed);
+    Ok(Json(prepared.feed))
+}
+
+fn home_catalog_query(rp: &RustyPipe, guest_only: bool) -> rustypipe::client::RustyPipeQuery {
+    let query = rp.query();
+    if guest_only {
+        query.unauthenticated()
+    } else {
+        query
+    }
+}
+
+async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHome, ApiError> {
     let rp = state.rp.clone();
-    let has_cookie = state.has_cookie();
-    let (charts_query, albums_query, videos_query) = (rp.query(), rp.query(), rp.query());
+    let has_cookie = !guest_only && state.has_cookie();
+    let charts_query = home_catalog_query(&rp, guest_only);
+    let albums_query = home_catalog_query(&rp, guest_only);
+    let videos_query = home_catalog_query(&rp, guest_only);
     let auth_queries = async {
         if !has_cookie {
             return None;
@@ -2105,10 +2153,12 @@ async fn home(
         albums_query.music_new_albums(),
         videos_query.music_new_videos(),
         auth_queries,
-        fetch_music_home_shelves(&state),
+        fetch_music_home_shelves(&state, guest_only),
     );
     // Limit only optional details, never the native or fallback shelf fetches.
     let enrichment_budget = HomeEnrichmentBudget::new(HOME_ENRICHMENT_BUDGET);
+    // No preview if a fallback must still fetch and place a recommendation shelf.
+    let mut deferred = (guest_only && !music_home_shelves.is_empty()).then(Vec::new);
     let mut discovery_shelves = Vec::new();
     let mut first_error: Option<String> = None;
     let mut guest_seed: Option<String> = None;
@@ -2120,10 +2170,12 @@ async fn home(
                 guest_seed.get_or_insert_with(|| track.id.clone());
             }
             if !charts.top_tracks.is_empty() {
-                let rows = home_track_rows(
+                let rows = home_discovery_track_rows(
                     &state,
                     charts.top_tracks.iter().take(12).cloned().collect(),
                     enrichment_budget,
+                    "charts-top",
+                    &mut deferred,
                 )
                 .await;
                 discovery_shelves.push(PluginHomeShelf {
@@ -2135,10 +2187,12 @@ async fn home(
                 });
             }
             if !charts.trending_tracks.is_empty() {
-                let rows = home_track_rows(
+                let rows = home_discovery_track_rows(
                     &state,
                     charts.trending_tracks.iter().take(12).cloned().collect(),
                     enrichment_budget,
+                    "charts-trending",
+                    &mut deferred,
                 )
                 .await;
                 discovery_shelves.push(PluginHomeShelf {
@@ -2209,10 +2263,12 @@ async fn home(
                 guest_seed.get_or_insert_with(|| video.id.clone());
             }
             if !videos.is_empty() {
-                let rows = home_track_rows(
+                let rows = home_discovery_track_rows(
                     &state,
                     videos.iter().take(12).cloned().collect(),
                     enrichment_budget,
+                    "new-videos",
+                    &mut deferred,
                 )
                 .await;
                 discovery_shelves.push(PluginHomeShelf {
@@ -2380,10 +2436,10 @@ async fn home(
         let mut recommendation_seed = history_seed.or(saved_track_seed).or(guest_seed);
         if recommendation_seed.is_none() {
             if let Some(album_id) = first_new_album_id {
-                let query = if state.has_session() {
+                let query = if !guest_only && state.has_session() {
                     rp.query().authenticated()
                 } else {
-                    rp.query()
+                    home_catalog_query(&rp, guest_only)
                 };
                 if let Ok(Ok(album)) = tokio::time::timeout(
                     Duration::from_secs(3),
@@ -2398,7 +2454,7 @@ async fn home(
         if let Some(shelf) = recommendation_shelf(
             &state,
             recommendation_seed,
-            state.has_session(),
+            !guest_only && state.has_session(),
             enrichment_budget,
         )
         .await
@@ -2417,9 +2473,11 @@ async fn home(
             return Err(ApiError::bad_gateway(message));
         }
     }
-    let feed = PluginHomeFeed { shelves };
-    home_cache_put(&state, &feed);
-    Ok(Json(feed))
+    Ok(PreparedHome {
+        feed: PluginHomeFeed { shelves },
+        deferred: deferred.unwrap_or_default(),
+        budget: enrichment_budget,
+    })
 }
 
 async fn search(
@@ -5064,7 +5122,7 @@ VARIABLES DE ENTORNO:
   YTM_BRIDGE_TOKEN      Token Bearer explicito; si se define no se escribe en disco
   CIACCO_PLUGIN_TOKEN_DIR  Raiz de credenciales de plugins (por defecto %LOCALAPPDATA%\\ciacco\\plugins)
   CIACCO_PLUGIN_DATA_DIR  Directorio de datos del servicio; la cache va en <dir>\\cache
-  YTM_BRIDGE_TOKEN_DIR  Directorio propio de ytm-bridge (sobrescribe la raiz; contiene sidecar.json)
+  YTM_BRIDGE_TOKEN_DIR  Directorio propio de yt-music (sobrescribe la raiz; contiene sidecar.json)
   YTM_BRIDGE_CACHE_DIR  Directorio de cache/sesion (sobrescribe CIACCO_PLUGIN_DATA_DIR)"
     );
 }
@@ -5290,6 +5348,8 @@ async fn main() {
         public_lyrics: PublicResponses::new(LYRICS_CACHE_TTL, LYRICS_CACHE_CAP),
         search_cache: Mutex::new(HashMap::new()),
         home_cache: Mutex::new(None),
+        home_progress_enabled: std::env::var("YTM_HOME_PROGRESS").ok().as_deref() == Some("1"),
+        home_progress_cache: Mutex::new(None),
         artwork_urls: Mutex::new(HashMap::new()),
         artwork_memory: Mutex::new(HashMap::new()),
         artwork_locks: Mutex::new(HashMap::new()),
@@ -5304,6 +5364,7 @@ async fn main() {
         .route("/v1/auth/device", post(auth_start_device))
         .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/home", get(home))
+        .route("/v1/home/progress", get(home_progress::handle))
         .route("/v1/search", get(search))
         .route("/v1/artwork/{id}", get(serve_artwork))
         .route("/v1/streams/resolve", post(resolve_stream))
@@ -5343,7 +5404,8 @@ mod tests {
     fn manifest_is_complete_and_requires_token() {
         let manifest: Value =
             serde_json::from_str(include_str!("../plugin/manifest.json")).unwrap();
-        assert_eq!(manifest["id"], "ytm-bridge");
+        assert_eq!(manifest["id"], "yt-music");
+        assert_eq!(manifest["name"], "YT Music");
         assert_eq!(manifest["version"], VERSION);
         assert_eq!(manifest["runtime"], "http");
         assert_eq!(manifest["allowLocalhost"], true);
@@ -5700,7 +5762,7 @@ mod tests {
         (format!("http://{addr}/audio"), hits)
     }
 
-    fn test_app_state(http: reqwest::Client, cache_dir: PathBuf) -> Arc<AppState> {
+    pub(super) fn test_app_state(http: reqwest::Client, cache_dir: PathBuf) -> Arc<AppState> {
         let rp = RustyPipe::builder()
             .storage_dir(cache_dir.join("rp"))
             .no_reporter()
@@ -5726,6 +5788,8 @@ mod tests {
             public_lyrics: PublicResponses::new(LYRICS_CACHE_TTL, LYRICS_CACHE_CAP),
             search_cache: Mutex::new(HashMap::new()),
             home_cache: Mutex::new(None),
+            home_progress_enabled: false,
+            home_progress_cache: Mutex::new(None),
             artwork_urls: Mutex::new(HashMap::new()),
             artwork_memory: Mutex::new(HashMap::new()),
             artwork_locks: Mutex::new(HashMap::new()),

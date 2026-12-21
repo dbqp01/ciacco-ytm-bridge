@@ -1,0 +1,400 @@
+//! An opt-in, two-snapshot Home response for an isolated guest request.
+
+use std::io::{self, Write};
+use std::sync::{atomic::Ordering, Arc};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use futures_util::{stream, StreamExt};
+use rustypipe::model::TrackItem;
+use serde::Serialize;
+
+use super::{
+    build_home, check_auth, home_track_rows, ApiError, AppState, CachedHome, HomeEnrichmentBudget,
+    PluginHomeFeed, PluginSearchItem, PluginTrack, HOME_CACHE_TTL,
+};
+
+const MAX_SHELVES: usize = 32;
+const MAX_ROWS: usize = 256;
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+
+pub(super) struct DeferredHomeTracks {
+    pub(super) shelf_id: &'static str,
+    pub(super) items: Vec<TrackItem>,
+}
+
+pub(super) struct PreparedHome {
+    pub(super) feed: PluginHomeFeed,
+    pub(super) deferred: Vec<DeferredHomeTracks>,
+    pub(super) budget: HomeEnrichmentBudget,
+}
+
+fn enrich_existing_rows(items: &mut [PluginSearchItem], rows: Vec<PluginTrack>) {
+    if items.len() != rows.len() {
+        return;
+    }
+    for (item, row) in items.iter_mut().zip(rows) {
+        let PluginSearchItem::Track(base) = item else {
+            continue;
+        };
+        if base.remote_id == row.remote_id {
+            // Keep the existing occurrence, identity and non-display stream metadata.
+            base.title = row.title;
+            base.artists = row.artists;
+            base.album = row.album;
+            base.duration_ms = row.duration_ms;
+            base.artwork_url = row.artwork_url;
+        }
+    }
+}
+
+impl PreparedHome {
+    async fn complete(
+        mut self,
+        state: &Arc<AppState>,
+        generation: u64,
+    ) -> io::Result<PluginHomeFeed> {
+        for pending in self.deferred {
+            ensure_guest(state, generation)?;
+            let Some(shelf) = self
+                .feed
+                .shelves
+                .iter_mut()
+                .find(|shelf| shelf.id == pending.shelf_id)
+            else {
+                continue;
+            };
+            let rows = home_track_rows(state, pending.items, self.budget).await;
+            enrich_existing_rows(&mut shelf.items, rows);
+        }
+        ensure_guest(state, generation)?;
+        Ok(self.feed)
+    }
+}
+
+fn ensure_guest(state: &AppState, generation: u64) -> io::Result<()> {
+    if state.has_session() || state.auth_generation.load(Ordering::Acquire) != generation {
+        Err(io::Error::other(
+            "Home progress requires the same guest session",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn read_completed(state: &AppState, generation: u64) -> Option<PluginHomeFeed> {
+    state
+        .home_progress_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|(epoch, record)| *epoch == generation && record.at.elapsed() <= HOME_CACHE_TTL)
+        .map(|(_, record)| record.feed.clone())
+}
+
+#[derive(Serialize)]
+struct Record<'a> {
+    phase: &'static str,
+    feed: &'a PluginHomeFeed,
+}
+
+#[derive(Default)]
+struct LimitedRecord(Vec<u8>);
+impl Write for LimitedRecord {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_RECORD_BYTES - 1 - self.0.len() {
+            return Err(io::Error::other(
+                "Home progress record exceeds its size limit",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode(phase: &'static str, feed: &PluginHomeFeed) -> io::Result<Bytes> {
+    if feed.shelves.len() > MAX_SHELVES
+        || feed
+            .shelves
+            .iter()
+            .map(|shelf| shelf.items.len())
+            .sum::<usize>()
+            > MAX_ROWS
+    {
+        return Err(io::Error::other(
+            "Home progress layout exceeds its row limit",
+        ));
+    }
+    let mut output = LimitedRecord::default();
+    serde_json::to_writer(&mut output, &Record { phase, feed })?;
+    output.0.push(b'\n');
+    Ok(Bytes::from(output.0))
+}
+
+fn error(status: StatusCode, code: &'static str) -> ApiError {
+    ApiError {
+        status,
+        message: code.into(),
+    }
+}
+
+fn response(body: Body) -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("static Home progress response headers")
+}
+
+fn finished_response(
+    state: Arc<AppState>,
+    generation: u64,
+    prepared: PreparedHome,
+    cache_finished: bool,
+) -> Result<Response, ApiError> {
+    let complete = prepared.deferred.is_empty();
+    let phase = if complete { "complete" } else { "preview" };
+    let first = encode(phase, &prepared.feed)
+        .map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY, "homeProgressTooLarge"))?;
+    let (initial, preview) = if complete {
+        (Some(first), None)
+    } else {
+        (None, Some(first))
+    };
+    let guard = Arc::clone(&state);
+    let head = stream::iter(preview).map(move |record| -> io::Result<Bytes> {
+        ensure_guest(&guard, generation)?;
+        Ok(record)
+    });
+    // No spawned work: dropping the response body drops pending enrichment.
+    let tail = stream::once(async move {
+        let feed = prepared.complete(&state, generation).await?;
+        let record = match initial {
+            Some(done) => done,
+            None => encode("complete", &feed)?,
+        };
+        if cache_finished {
+            let mut cache = state
+                .home_progress_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ensure_guest(&state, generation)?;
+            *cache = Some((
+                generation,
+                CachedHome {
+                    feed,
+                    at: Instant::now(),
+                },
+            ));
+        }
+        Ok::<_, io::Error>(record)
+    });
+    Ok(response(Body::from_stream(head.chain(tail))))
+}
+
+pub(super) async fn handle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    check_auth(&state, &headers)?;
+    if !state.home_progress_enabled {
+        return Err(error(StatusCode::NOT_FOUND, "homeProgressUnavailable"));
+    }
+    let generation = state.auth_generation.load(Ordering::Acquire);
+    let active_guest = || {
+        ensure_guest(&state, generation)
+            .map_err(|_| error(StatusCode::CONFLICT, "homeProgressGuestOnly"))
+    };
+    active_guest()?;
+    if let Some(feed) = read_completed(&state, generation) {
+        let prepared = PreparedHome {
+            feed,
+            deferred: Vec::new(),
+            budget: HomeEnrichmentBudget::new(Duration::ZERO),
+        };
+        return finished_response(Arc::clone(&state), generation, prepared, false);
+    }
+    let result = build_home(Arc::clone(&state), true).await;
+    active_guest()?;
+    let prepared = result.map_err(|_| error(StatusCode::BAD_GATEWAY, "homeProgressSourceError"))?;
+    finished_response(Arc::clone(&state), generation, prepared, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PluginHomeShelf;
+
+    fn track(id: &str, title: &str, duration_ms: u64) -> PluginTrack {
+        PluginTrack {
+            remote_id: id.into(),
+            title: title.into(),
+            artists: vec!["Artist".into()],
+            album: String::new(),
+            duration_ms,
+            artwork_url: None,
+            mime_type: None,
+            bitrate: None,
+            lossless: Some(false),
+        }
+    }
+
+    fn fixture() -> PluginHomeFeed {
+        PluginHomeFeed {
+            shelves: vec![
+                PluginHomeShelf {
+                    id: "native".into(),
+                    title: "Native".into(),
+                    subtitle: "Existing order".into(),
+                    items: vec![PluginSearchItem::Track(track("keep", "Original", 0))],
+                    library: false,
+                },
+                PluginHomeShelf {
+                    id: "charts-top".into(),
+                    title: "Chart".into(),
+                    subtitle: String::new(),
+                    items: vec![
+                        PluginSearchItem::Track(track("same", "First", 0)),
+                        PluginSearchItem::Track(track("same", "Second", 0)),
+                    ],
+                    library: false,
+                },
+            ],
+        }
+    }
+
+    fn pending() -> PreparedHome {
+        PreparedHome {
+            feed: fixture(),
+            deferred: vec![DeferredHomeTracks {
+                shelf_id: "charts-top",
+                items: Vec::new(),
+            }],
+            budget: HomeEnrichmentBudget::new(Duration::ZERO),
+        }
+    }
+
+    fn state(enable: bool) -> Arc<AppState> {
+        let dir = std::env::temp_dir().join(format!(
+            "ciacco-prog-nav-{}-{}",
+            std::process::id(),
+            crate::PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut state = crate::tests::test_app_state(reqwest::Client::new(), dir);
+        Arc::get_mut(&mut state).unwrap().home_progress_enabled = enable;
+        state
+    }
+
+    fn auth() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn updates_track_occurrences_only_when_identity_matches() {
+        let mut feed = fixture();
+        let row = &mut feed.shelves[1].items;
+        let mut match_id = track("same", "Details", 2000);
+        match_id.lossless = Some(true);
+        enrich_existing_rows(row, vec![match_id, track("changed", "Unrelated", 8000)]);
+        let data: serde_json::Value = serde_json::to_value(&feed).unwrap();
+        assert_eq!(data["shelves"][0]["id"], "native");
+        assert_eq!(data["shelves"][1]["id"], "charts-top");
+        let items = data["shelves"][1]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["remoteId"], "same");
+        assert_eq!(items[0]["title"], "Details");
+        assert_eq!(items[0]["durationMs"], 2000);
+        assert_eq!(items[0]["lossless"], false);
+        assert_eq!(items[1]["remoteId"], "same");
+        assert_eq!(items[1]["title"], "Second");
+        assert_eq!(items[1]["durationMs"], 0);
+    }
+
+    #[test]
+    fn records_reject_size_and_layout_overflow_without_truncation() {
+        let mut too_large = fixture();
+        too_large.shelves[0].title = "x".repeat(MAX_RECORD_BYTES);
+        assert!(encode("complete", &too_large).is_err());
+        let mut too_many = fixture();
+        let item = too_many.shelves[0].items[0].clone();
+        too_many.shelves[0].items = vec![item; MAX_ROWS + 1];
+        assert!(encode("preview", &too_many).is_err());
+        let valid = encode("preview", &fixture()).unwrap();
+        assert_eq!(valid.last(), Some(&b'\n'));
+        assert_eq!(valid.iter().filter(|&&b| b == b'\n').count(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_enabled_guest_route_can_receive_progress() {
+        let check = |problem: Option<ApiError>, status| {
+            assert_eq!(problem.expect("must reject").status, status)
+        };
+        check(
+            handle(State(state(false)), auth()).await.err(),
+            StatusCode::NOT_FOUND,
+        );
+        let enabled = state(true);
+        check(
+            handle(State(Arc::clone(&enabled)), HeaderMap::new())
+                .await
+                .err(),
+            StatusCode::UNAUTHORIZED,
+        );
+        enabled.has_oauth.store(true, Ordering::Release);
+        check(
+            handle(State(enabled), auth()).await.err(),
+            StatusCode::CONFLICT,
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_cache_is_final_only_and_generation_scoped() {
+        let state = state(true);
+        let initial = finished_response(Arc::clone(&state), 0, pending(), true)
+            .ok()
+            .unwrap();
+        let mut body = initial.into_body().into_data_stream();
+        let preview: serde_json::Value =
+            serde_json::from_slice(&body.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(preview["phase"], "preview");
+        assert!(read_completed(&state, 0).is_none());
+        let complete: serde_json::Value =
+            serde_json::from_slice(&body.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(complete["phase"], "complete");
+        assert_eq!(complete["feed"], preview["feed"]);
+        assert!(body.next().await.is_none());
+        assert!(read_completed(&state, 0).is_some());
+        assert!(read_completed(&state, 1).is_none());
+        let warm = handle(State(state), auth()).await.ok().unwrap();
+        assert_eq!(warm.headers()[header::CONTENT_TYPE], "application/x-ndjson");
+        let mut body = warm.into_body().into_data_stream();
+        let record: serde_json::Value =
+            serde_json::from_slice(&body.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(record, complete);
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn changes_after_preview_abort_and_do_not_cache() {
+        let state = state(true);
+        let mut body = finished_response(Arc::clone(&state), 0, pending(), true)
+            .ok()
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        state.auth_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(read_completed(&state, 0).is_none());
+        assert!(read_completed(&state, 1).is_none());
+    }
+}
