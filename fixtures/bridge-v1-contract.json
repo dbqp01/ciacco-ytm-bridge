@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "health": {
+    "public": {
+      "ok": true,
+      "status": "ok",
+      "service": "ciacco-ytm-bridge",
+      "authRequired": true,
+      "serviceRunning": true
+    },
+    "managementGuestExtensions": { "homeProgress": 1 }
+  },
+  "errorResponses": [
+    {
+      "name": "local-auth-required",
+      "status": 401,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "Invalid or missing bearer token", "code": "authRequired" }
+    },
+    {
+      "name": "web-account-required",
+      "status": 401,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "YouTube Music web account required", "code": "authRequired" }
+    },
+    {
+      "name": "matching-forbidden",
+      "status": 403,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "The audio-matching credential permits health, search, stream resolution and audio only", "code": "forbidden" }
+    },
+    {
+      "name": "account-unavailable",
+      "status": 503,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "YouTube Music authentication is unavailable", "code": "authUnavailable" }
+    },
+    {
+      "name": "rate-limited",
+      "status": 429,
+      "headers": { "content-type": "application/json", "retry-after": "2" },
+      "body": { "error": "YouTube Music rate limit exceeded", "code": "rateLimited", "retryAfterMs": 1501 }
+    },
+    {
+      "name": "stale-stream",
+      "status": 410,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "The stream is stale; resolve it again", "code": "staleStream" }
+    },
+    {
+      "name": "upstream-unavailable",
+      "status": 502,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "YouTube Music is temporarily unavailable", "code": "upstreamUnavailable" }
+    },
+    {
+      "name": "proxy-saturated",
+      "status": 503,
+      "headers": { "content-type": "application/json", "retry-after": "1" },
+      "body": { "error": "Audio proxy is busy; retry shortly", "code": "upstreamUnavailable", "retryAfterMs": 1000 }
+    },
+    {
+      "name": "invalid-request",
+      "status": 400,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "Invalid remoteId", "code": "invalidRequest" }
+    },
+    {
+      "name": "content-not-found",
+      "status": 404,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "Content not found", "code": "notFound" }
+    },
+    {
+      "name": "progress-disabled",
+      "status": 404,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "homeProgressUnavailable", "code": "notFound" }
+    },
+    {
+      "name": "progress-session-conflict",
+      "status": 409,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "homeProgressGuestOnly", "code": "invalidRequest" }
+    },
+    {
+      "name": "progress-record-too-large",
+      "status": 422,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "homeProgressTooLarge", "code": "invalidRequest" }
+    }
+  ],
+  "consumerErrors": [
+    {
+      "name": "unknown-code",
+      "status": 502,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "untrusted message", "code": "futureUnknownCode" },
+      "expectedCode": null,
+      "expectedRetryAfterMs": null
+    },
+    {
+      "name": "status-code-mismatch",
+      "status": 503,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "untrusted message", "code": "staleStream" },
+      "expectedCode": null,
+      "expectedRetryAfterMs": null
+    },
+    {
+      "name": "legacy-error",
+      "status": 502,
+      "headers": { "content-type": "application/json" },
+      "body": { "error": "legacy message" },
+      "expectedCode": null,
+      "expectedRetryAfterMs": null
+    },
+    {
+      "name": "retry-header-larger-than-body",
+      "status": 429,
+      "headers": { "content-type": "application/json", "retry-after": "3" },
+      "body": { "error": "untrusted message", "code": "rateLimited", "retryAfterMs": 1501 },
+      "expectedCode": "rateLimited",
+      "expectedRetryAfterMs": 3000
+    },
+    {
+      "name": "legacy-rate-limit-header",
+      "status": 429,
+      "headers": { "content-type": "application/json", "retry-after": "4" },
+      "body": { "error": "legacy message" },
+      "expectedCode": null,
+      "expectedRetryAfterMs": 4000
+    },
+    {
+      "name": "unknown-rate-limit-code-ignores-body-delay",
+      "status": 429,
+      "headers": { "content-type": "application/json", "retry-after": "3" },
+      "body": { "error": "untrusted message", "code": "futureUnknownCode", "retryAfterMs": 100000 },
+      "expectedCode": null,
+      "expectedRetryAfterMs": 3000
+    },
+    {
+      "name": "known-rate-limit-with-invalid-hints",
+      "status": 429,
+      "headers": { "content-type": "application/json", "retry-after": "invalid" },
+      "body": { "error": "untrusted message", "code": "rateLimited", "retryAfterMs": "untrusted" },
+      "expectedCode": "rateLimited",
+      "expectedRetryAfterMs": null
+    }
+  ],
+  "retryAfterCases": [
+    { "value": "7", "now": "Sun, 06 Nov 1994 08:49:37 GMT", "expectedMs": 7000 },
+    { "value": "Sun, 06 Nov 1994 08:49:45 GMT", "now": "Sun, 06 Nov 1994 08:49:37 GMT", "expectedMs": 8000 },
+    { "value": "Sun, 06 Nov 1994 08:49:36 GMT", "now": "Sun, 06 Nov 1994 08:49:37 GMT", "expectedMs": 0 },
+    { "value": "999999999999999999999999999999", "now": "Sun, 06 Nov 1994 08:49:37 GMT", "expectedMs": 86400000 },
+    { "value": "invalid date", "now": "Sun, 06 Nov 1994 08:49:37 GMT", "expectedMs": 30000 }
+  ],
+  "homeProgress": {
+    "contentType": "application/x-ndjson",
+    "cacheControl": "no-store",
+    "records": {
+      "preview": {
+        "phase": "preview",
+        "feed": { "shelves": [
+          { "id": "synthetic", "title": "Synthetic", "subtitle": "", "library": false, "items": [
+            { "kind": "track", "remoteId": "Track_A", "title": "Original", "artists": ["Synthetic Artist"], "album": "", "durationMs": 1000, "artworkUrl": null, "lossless": false }
+          ] }
+        ] }
+      },
+      "complete": {
+        "phase": "complete",
+        "feed": { "shelves": [
+          { "id": "synthetic", "title": "Synthetic", "subtitle": "", "library": false, "items": [
+            { "kind": "track", "remoteId": "Track_A", "title": "Enriched", "artists": ["Synthetic Artist"], "album": "", "durationMs": 2000, "artworkUrl": null, "lossless": false }
+          ] }
+        ] }
+      }
+    },
+    "sequences": [
+      { "name": "preview-complete", "phases": ["preview", "complete"], "valid": true },
+      { "name": "complete-only", "phases": ["complete"], "valid": true },
+      { "name": "preview-only-truncated", "phases": ["preview"], "valid": false },
+      { "name": "complete-then-preview", "phases": ["complete", "preview"], "valid": false },
+      { "name": "repeated-preview", "phases": ["preview", "preview"], "valid": false },
+      { "name": "duplicate-complete", "phases": ["complete", "complete"], "valid": false }
+    ]
+  }
+}

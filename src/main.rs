@@ -130,6 +130,8 @@ struct AppState {
     cache_dir: PathBuf,
     bind_addr: SocketAddr,
     audio_tracks: Mutex<HashMap<String, CachedAudioTrack>>,
+    #[cfg(test)]
+    fixture_audio_resolver_attempts: Option<AtomicU64>,
     page_cache: Mutex<HashMap<String, PageChain>>,
     public_artist_tracks: PublicResponses<CachedArtistTracks>,
     public_lyrics: PublicResponses<Value>,
@@ -715,9 +717,11 @@ fn parse_bind_address(value: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = value
         .parse()
         .map_err(|_| "Invalid YTM_BRIDGE_BIND socket address".to_string())?;
-    if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
-        && addr.ip() != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-    {
+    let literal_loopback = match addr {
+        SocketAddr::V4(addr) => *addr.ip() == Ipv4Addr::LOCALHOST,
+        SocketAddr::V6(addr) => *addr.ip() == std::net::Ipv6Addr::LOCALHOST && addr.scope_id() == 0,
+    };
+    if !literal_loopback {
         return Err(LOOPBACK_BIND_REQUIRED.into());
     }
     Ok(addr)
@@ -2116,14 +2120,21 @@ async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
         "version": VERSION,
         "authRequired": true,
         "serviceRunning": true,
-        "ytDlp": state.yt_dlp_bin.is_some(),
     });
     // The supervisor may probe before loading its credential. No account details
     // are disclosed to unauthenticated or audio-matching callers.
     if bearer_authorized(&state.bearer_token, &headers) {
+        let generation = state.auth_generation.load(Ordering::Acquire);
         let auth = state.auth_status();
         body["authenticated"] = json!(auth.authenticated);
         body["authMethod"] = json!(auth.method);
+        body["ytDlp"] = json!(state.yt_dlp_bin.is_some());
+        if !auth.authenticated
+            && auth.state != "pending"
+            && home_progress::available(&state, generation)
+        {
+            body["extensions"] = json!({ "homeProgress": home_progress::PROTOCOL_VERSION });
+        }
     }
     Json(body)
 }
@@ -2265,17 +2276,17 @@ async fn auth_logout(
         }
         *runtime = AuthRuntime::idle();
     }
-    let _ = state.rp.user_auth_logout().await;
-    let _ = state.rp.user_auth_remove_cookie().await;
-    let cookies_copy = state.cache_dir.join("cookies.txt");
-    if cookies_copy.is_file() {
-        let _ = std::fs::remove_file(cookies_copy);
-    }
+    // Stop using credentials for new requests before waiting on logout.
     state.has_oauth.store(false, Ordering::Release);
     state.has_cookie.store(false, Ordering::Release);
+    let _ = state.rp.user_auth_logout().await;
+    let _ = state.rp.user_auth_remove_cookie().await;
+    let copy_removal = remove_cookie_copy(&state.cache_dir);
     state.auth_generation.fetch_add(1, Ordering::SeqCst);
     clear_personalized_caches(&state);
     revoke_compatibility_access(&state).map_err(ApiError::bad_gateway)?;
+    copy_removal
+        .map_err(|e| ApiError::bad_gateway(format!("Failed removing optional cookie copy: {e}")))?;
     Ok(Json(state.auth_status()))
 }
 
@@ -4753,6 +4764,13 @@ async fn resolve_primary_with_fallback(
     remote_id: &str,
     wanted_itag: Option<u32>,
 ) -> Result<(UpstreamStream, AudioMeta), ApiError> {
+    // A loopback fixture can opt out of every real provider request, including
+    // on a regression that unexpectedly admits an unseeded track.
+    #[cfg(test)]
+    if let Some(attempts) = &state.fixture_audio_resolver_attempts {
+        attempts.fetch_add(1, Ordering::SeqCst);
+        return Err(ApiError::upstream_unavailable());
+    }
     match resolve_via_visionos(state, remote_id, wanted_itag).await {
         Ok(result) => Ok(result),
         Err(error) if error.code == api_error::ApiErrorCode::RateLimited => Err(error),
@@ -5018,7 +5036,7 @@ async fn resolve_via_yt_dlp(
         "-j",
     ]);
     let cookies_path = state.cache_dir.join("cookies.txt");
-    if cookies_path.is_file() {
+    if state.has_cookie() && cookies_path.is_file() {
         cmd.arg("--cookies").arg(&cookies_path);
     }
     cmd.arg(format!("https://www.youtube.com/watch?v={remote_id}"));
@@ -6204,6 +6222,90 @@ fn write_private_file(path: &Path, payload: &[u8], replace: bool) -> std::io::Re
     result
 }
 
+fn remove_cookie_copy(cache_dir: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(cache_dir.join("cookies.txt")) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+// The optional Netscape mirror must never outlive a successful account
+// replacement. Withdraw it before changing RustyPipe's canonical cookie,
+// and allow restoration only if the setter rejected the new account.
+struct CookieCopyWithdrawal {
+    original: PathBuf,
+    inactive: Option<PathBuf>,
+}
+
+impl CookieCopyWithdrawal {
+    fn restore(mut self) -> std::io::Result<()> {
+        if let Some(inactive) = self.inactive.take() {
+            // Called only when the setter explicitly rejects the new cookie.
+            // Never clobber a newly published copy; retain the inactive file
+            // for recovery if the filesystem prevents restoration.
+            std::fs::hard_link(&inactive, &self.original)?;
+            std::fs::remove_file(inactive)?;
+        }
+        Ok(())
+    }
+
+    fn discard(mut self) -> std::io::Result<()> {
+        // On successful account replacement, even a failed unlink must not
+        // restore the inactive old account on Drop.
+        if let Some(inactive) = self.inactive.take() {
+            std::fs::remove_file(inactive)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CookieCopyWithdrawal {
+    fn drop(&mut self) {
+        // Cancellation may arrive after the canonical cookie changed but
+        // before its setter returned. Never republish an ambiguous old copy.
+        if let Some(inactive) = self.inactive.take() {
+            let _ = std::fs::remove_file(inactive);
+        }
+    }
+}
+
+fn withdraw_cookie_copy(cache_dir: &Path) -> std::io::Result<CookieCopyWithdrawal> {
+    use std::io::{Error, ErrorKind};
+    let original = cache_dir.join("cookies.txt");
+    match std::fs::symlink_metadata(&original) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(CookieCopyWithdrawal {
+                original,
+                inactive: None,
+            })
+        }
+        Err(err) => return Err(err),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Optional cookie copy is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let inactive = original.with_extension(format!(
+        "inactive.{}",
+        generate_token().map_err(Error::other)?
+    ));
+    // Same-volume no-clobber publication, just as with the sidecar. Only
+    // after this succeeds do we own the inactive pathname.
+    std::fs::hard_link(&original, &inactive)?;
+    if let Err(err) = std::fs::remove_file(&original) {
+        let _ = std::fs::remove_file(&inactive);
+        return Err(err);
+    }
+    Ok(CookieCopyWithdrawal {
+        original,
+        inactive: Some(inactive),
+    })
+}
+
 fn load_or_create_credential(
     plugin_dir: &Path,
     env_token: Option<&str>,
@@ -6473,10 +6575,12 @@ async fn run_cli_subcommand(cmd: &str, args: &[std::ffi::OsString]) -> Result<i3
 
             let is_netscape =
                 trimmed.contains("# Netscape") || trimmed.lines().any(|l| l.contains('\t'));
-            if is_netscape {
+            let withdrawn = withdraw_cookie_copy(&cache_dir)
+                .map_err(|e| format!("Cannot withdraw previous optional cookie copy: {e}"))?;
+            let imported = if is_netscape {
                 rp.user_auth_set_cookie_txt(trimmed)
                     .await
-                    .map_err(|e| format!("Error importando cookies Netscape: {e}"))?;
+                    .map_err(|e| format!("Error importando cookies Netscape: {e}"))
             } else {
                 let header_val = trimmed
                     .strip_prefix("Cookie:")
@@ -6485,8 +6589,17 @@ async fn run_cli_subcommand(cmd: &str, args: &[std::ffi::OsString]) -> Result<i3
                     .trim();
                 rp.user_auth_set_cookie(header_val)
                     .await
-                    .map_err(|e| format!("Error importando cookie header: {e}"))?;
+                    .map_err(|e| format!("Error importando cookie header: {e}"))
+            };
+            if let Err(error) = imported {
+                withdrawn.restore().map_err(|restore| {
+                    format!("{error}; could not restore optional cookie copy: {restore}")
+                })?;
+                return Err(error);
             }
+            withdrawn
+                .discard()
+                .map_err(|e| format!("Cannot discard inactive cookie copy: {e}"))?;
 
             rp.user_auth_check_cookie()
                 .await
@@ -6536,18 +6649,16 @@ async fn run_cli_subcommand(cmd: &str, args: &[std::ffi::OsString]) -> Result<i3
         }
         "logout" => {
             let mut cleared = Vec::new();
-            let mut removed_cookies = rp.user_auth_remove_cookie().await.is_ok();
-            let cookies_copy = cache_dir.join("cookies.txt");
-            if cookies_copy.exists() && std::fs::remove_file(&cookies_copy).is_ok() {
-                removed_cookies = true;
-            }
-            if removed_cookies {
+            let removed_cookies = rp.user_auth_remove_cookie().await.is_ok();
+            let copy_removal = remove_cookie_copy(&cache_dir);
+            if removed_cookies || copy_removal.as_ref().is_ok_and(|removed| *removed) {
                 cleared.push("cookies");
             }
             if rp.user_auth_logout().await.is_ok() {
                 cleared.push("OAuth");
             }
             credential::revoke_compat_credential(&compatibility_sidecar_path()?)?;
+            copy_removal.map_err(|e| format!("Failed removing optional cookie copy: {e}"))?;
             if cleared.is_empty() {
                 println!("No habia sesion activa guardada.");
             } else {
@@ -6650,6 +6761,8 @@ async fn serve_bridge() -> Result<(), String> {
         cache_dir: cache_dir.clone(),
         bind_addr,
         audio_tracks: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        fixture_audio_resolver_attempts: None,
         page_cache: Mutex::new(HashMap::new()),
         public_artist_tracks: PublicResponses::new(
             ARTIST_TRACKS_CACHE_TTL,
@@ -6773,6 +6886,7 @@ mod tests {
             "127.0.0.2:47910",
             "192.168.1.2:47910",
             "[::ffff:127.0.0.1]:47910",
+            "[::1%2]:47910",
             "localhost:47910",
             "invalid",
         ] {
@@ -7152,6 +7266,59 @@ mod tests {
     }
 
     #[test]
+    fn optional_cookie_copy_is_withdrawn_restored_or_discarded_without_stale_data() {
+        let directory = std::env::temp_dir().join(format!(
+            "ytm-bridge-cookie-copy-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("cookies.txt");
+        assert!(withdraw_cookie_copy(&directory).unwrap().inactive.is_none());
+        assert!(!remove_cookie_copy(&directory).unwrap());
+
+        write_private_file(&path, b"synthetic-cookie-one", true).unwrap();
+        let withdrawn = withdraw_cookie_copy(&directory).unwrap();
+        let inactive = withdrawn.inactive.as_ref().unwrap().clone();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&inactive).unwrap(), b"synthetic-cookie-one");
+        // Setter failed: recover without changing the previous mirror.
+        withdrawn.restore().unwrap();
+        assert!(!inactive.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic-cookie-one");
+
+        let withdrawn = withdraw_cookie_copy(&directory).unwrap();
+        let inactive = withdrawn.inactive.as_ref().unwrap().clone();
+        drop(withdrawn); // cancellation at an unknown point in the setter
+        assert!(!inactive.exists());
+        assert!(
+            !path.exists(),
+            "ambiguous cancellation must not restore stale credentials"
+        );
+
+        write_private_file(&path, b"synthetic-cookie-one", true).unwrap();
+        let withdrawn = withdraw_cookie_copy(&directory).unwrap();
+        let inactive = withdrawn.inactive.as_ref().unwrap().clone();
+        // Setter succeeded: no old mirror can survive a subsequent validation failure.
+        withdrawn.discard().unwrap();
+        assert!(!inactive.exists());
+        assert!(!path.exists());
+
+        write_private_file(&path, b"synthetic-cookie-two", true).unwrap();
+        assert!(remove_cookie_copy(&directory).unwrap());
+        assert!(!remove_cookie_copy(&directory).unwrap());
+        std::fs::create_dir(&path).unwrap();
+        assert!(remove_cookie_copy(&directory).is_err());
+        assert!(withdraw_cookie_copy(&directory).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn token_command_preserves_live_origin_and_secret_files() {
         let directory = std::env::temp_dir().join(format!(
             "ytm-bridge-token-cli-{}-{}",
@@ -7328,6 +7495,7 @@ mod tests {
             cache_dir,
             bind_addr: "127.0.0.1:47910".parse().unwrap(),
             audio_tracks: Mutex::new(HashMap::new()),
+            fixture_audio_resolver_attempts: None,
             page_cache: Mutex::new(HashMap::new()),
             public_artist_tracks: PublicResponses::new(
                 ARTIST_TRACKS_CACHE_TTL,
@@ -7687,6 +7855,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_extension_is_management_only_for_enabled_stable_guest() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-health-capability-{}-{}",
+            std::process::id(),
+            PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut state = test_app_state(reqwest::Client::new(), dir.clone());
+        *state.consumer_token.lock().unwrap() = Some("matching-only".into());
+        let contract: Value =
+            serde_json::from_str(include_str!("../fixtures/bridge-v1-contract.json")).unwrap();
+        let request_headers = |token: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(token) = token {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {token}").parse().unwrap(),
+                );
+            }
+            headers
+        };
+        let manager = request_headers(Some("test-token"));
+        assert!(health(State(state.clone()), manager.clone())
+            .await
+            .0
+            .get("extensions")
+            .is_none());
+        Arc::get_mut(&mut state).unwrap().home_progress_enabled = true;
+        for token in [None, Some("matching-only"), Some("invalid")] {
+            let mut response = health(State(state.clone()), request_headers(token)).await.0;
+            assert_eq!(response["version"], VERSION);
+            response.as_object_mut().unwrap().remove("version");
+            assert_eq!(response, contract["health"]["public"]);
+        }
+        let guest = health(State(state.clone()), manager.clone()).await.0;
+        assert_eq!(
+            guest["extensions"],
+            contract["health"]["managementGuestExtensions"]
+        );
+        assert_eq!(guest["authenticated"], false);
+        assert_eq!(guest["ytDlp"], false);
+
+        state.auth.lock().unwrap().state = "pending".into();
+        assert!(health(State(state.clone()), manager.clone())
+            .await
+            .0
+            .get("extensions")
+            .is_none());
+        state.auth.lock().unwrap().state = "idle".into();
+        state.has_oauth.store(true, Ordering::Release);
+        let oauth = health(State(state.clone()), manager.clone()).await.0;
+        assert_eq!(oauth["authMethod"], "oauth");
+        assert!(oauth.get("extensions").is_none());
+        state.has_oauth.store(false, Ordering::Release);
+        state.has_cookie.store(true, Ordering::Release);
+        let cookie = health(State(state.clone()), manager).await.0;
+        assert_eq!(cookie["authMethod"], "cookies");
+        assert!(cookie.get("extensions").is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn scoped_health_and_auth_handlers_do_not_disclose_account_or_manager_credentials() {
         let dir = std::env::temp_dir().join(format!(
             "ytm-contract-test-{}-{}",
@@ -7726,6 +7956,8 @@ mod tests {
             assert_eq!(body["ok"], true);
             assert!(body.get("authMethod").is_none());
             assert!(body.get("authenticated").is_none());
+            assert!(body.get("extensions").is_none());
+            assert!(body.get("ytDlp").is_none());
         }
         let manager: Value = client
             .get(format!("http://{addr}/v1/health"))
@@ -7748,6 +7980,15 @@ mod tests {
         let restricted: Value = restricted.json().await.unwrap();
         assert_eq!(restricted["code"], "forbidden");
         assert!(restricted["error"].as_str().unwrap().contains("audio only"));
+        let contract: Value =
+            serde_json::from_str(include_str!("../fixtures/bridge-v1-contract.json")).unwrap();
+        let expected = contract["errorResponses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "matching-forbidden")
+            .unwrap();
+        assert_eq!(restricted, expected["body"]);
         let unauth = client
             .get(format!("http://{addr}/v1/auth/status"))
             .send()
@@ -9006,7 +9247,16 @@ mod tests {
     }
 
     async fn seed_range_stress_track(state: &AppState, url: String, total: u64) -> Arc<ProxyTrack> {
-        let track = audio_track_for(state, "stress-fixture").unwrap();
+        seed_named_range_stress_track(state, "stress-fixture", url, total).await
+    }
+
+    async fn seed_named_range_stress_track(
+        state: &AppState,
+        remote_id: &str,
+        url: String,
+        total: u64,
+    ) -> Arc<ProxyTrack> {
+        let track = audio_track_for(state, remote_id).unwrap();
         track
             .desired_itag
             .store(FALLBACK_AUDIO_ITAG, Ordering::Release);
@@ -9517,6 +9767,304 @@ mod tests {
         let _ = server.await;
         let _ = upstream_server.await;
         drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_active_track_saturation_recovers_after_completion_and_disconnect() {
+        const WAIT: Duration = Duration::from_secs(5);
+        const TAIL: usize = 8;
+        let total = AUDIO_CHUNK_BYTES + TAIL as u64;
+
+        #[derive(Default)]
+        struct Gate {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            stopped: tokio::sync::Notify,
+        }
+        struct NotifyOnDrop(Arc<Gate>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.stopped.notify_one();
+            }
+        }
+        async fn open_pending(
+            client: &reqwest::Client,
+            base: &str,
+            id: usize,
+            gate: &Gate,
+            total: u64,
+        ) -> reqwest::Response {
+            let mut response = tokio::time::timeout(
+                WAIT,
+                client
+                    .get(format!("{base}/track-{id}"))
+                    .bearer_auth("test-token")
+                    .send(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.content_length(), Some(total));
+            let mut bytes = 0u64;
+            while bytes < AUDIO_CHUNK_BYTES {
+                let chunk = tokio::time::timeout(WAIT, response.chunk())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert!(chunk.iter().all(|byte| *byte == id as u8));
+                bytes += chunk.len() as u64;
+            }
+            assert_eq!(bytes, AUDIO_CHUNK_BYTES);
+            tokio::time::timeout(WAIT, gate.started.notified())
+                .await
+                .unwrap();
+            response
+        }
+        async fn assert_saturated(client: &reqwest::Client, base: &str, id: usize) {
+            let denied = tokio::time::timeout(
+                WAIT,
+                client
+                    .get(format!("{base}/track-{id}"))
+                    .bearer_auth("test-token")
+                    .send(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let contract: Value =
+                serde_json::from_str(include_str!("../fixtures/bridge-v1-contract.json")).unwrap();
+            let expected = contract["errorResponses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| case["name"] == "proxy-saturated")
+                .unwrap();
+            assert_eq!(
+                u64::from(denied.status().as_u16()),
+                expected["status"].as_u64().unwrap()
+            );
+            assert_eq!(
+                denied.headers()[header::CONTENT_TYPE],
+                expected["headers"]["content-type"].as_str().unwrap()
+            );
+            assert_eq!(
+                denied.headers()[header::RETRY_AFTER],
+                expected["headers"]["retry-after"].as_str().unwrap()
+            );
+            let json: Value = denied.json().await.unwrap();
+            assert_eq!(json, expected["body"]);
+        }
+        async fn wait_idle(state: &AppState, id: usize) {
+            let key = format!("track-{id}");
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let idle = state
+                        .audio_tracks
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .is_some_and(|entry| Arc::strong_count(&entry.track) == 1);
+                    if idle {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        let gates: Arc<Vec<_>> = Arc::new(
+            (0..AUDIO_TRACK_CACHE_CAP + 2)
+                .map(|_| Arc::new(Gate::default()))
+                .collect(),
+        );
+        let upstream = Router::new().route(
+            "/audio/{id}",
+            get({
+                let gates = gates.clone();
+                move |AxumPath(id): AxumPath<usize>, headers: HeaderMap| {
+                    let gate = gates[id].clone();
+                    async move {
+                        let (start, end) =
+                            parse_byte_range(headers[header::RANGE].to_str().unwrap(), total)
+                                .unwrap();
+                        let len = (end - start + 1) as usize;
+                        let body = if start == 0 {
+                            Body::from(vec![id as u8; len])
+                        } else {
+                            Body::from_stream(stream::once(async move {
+                                let _notify = NotifyOnDrop(gate.clone());
+                                gate.started.notify_one();
+                                gate.release.notified().await;
+                                Ok::<_, std::io::Error>(Bytes::from(vec![id as u8; len]))
+                            }))
+                        };
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(header::CONTENT_TYPE, "audio/mp4")
+                            .body(body)
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}/audio", listener.local_addr().unwrap());
+        let upstream_server =
+            tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let dir = range_stress_dir("multi-track-http");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap();
+        let mut state = test_app_state(client.clone(), dir.clone());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .fixture_audio_resolver_attempts = Some(AtomicU64::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1/audio", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v1/audio/{remote_id}", get(serve_audio))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                restrict_consumer,
+            ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut active = Vec::new();
+        for id in 0..AUDIO_TRACK_CACHE_CAP {
+            // Drop the seed reference before sending the request: the actual
+            // HTTP response (not the test) now holds the active track Arc.
+            drop(
+                seed_named_range_stress_track(
+                    &state,
+                    &format!("track-{id}"),
+                    format!("{upstream_base}/{id}"),
+                    total,
+                )
+                .await,
+            );
+            active.push(Some(
+                open_pending(&client, &base, id, &gates[id], total).await,
+            ));
+        }
+        {
+            let map = state.audio_tracks.lock().unwrap();
+            assert_eq!(map.len(), AUDIO_TRACK_CACHE_CAP);
+            assert!(map
+                .values()
+                .all(|entry| Arc::strong_count(&entry.track) > 1));
+        }
+        let ninth = AUDIO_TRACK_CACHE_CAP;
+        assert_saturated(&client, &base, ninth).await;
+
+        // A normal EOF releases the track Arc and allows a new admission.
+        gates[0].release.notify_one();
+        let tail = tokio::time::timeout(WAIT, active[0].take().unwrap().bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&tail[..], &[0u8; TAIL]);
+        tokio::time::timeout(WAIT, gates[0].stopped.notified())
+            .await
+            .unwrap();
+        wait_idle(&state, 0).await;
+        drop(
+            seed_named_range_stress_track(
+                &state,
+                &format!("track-{ninth}"),
+                format!("{upstream_base}/{ninth}"),
+                total,
+            )
+            .await,
+        );
+        let ninth_response = open_pending(&client, &base, ninth, &gates[ninth], total).await;
+        assert!(!state.audio_tracks.lock().unwrap().contains_key("track-0"));
+
+        // Saturate again; then abruptly close a pending HTTP body. The
+        // upstream tail never gets a release permit, so Drop proves cancel.
+        let tenth = ninth + 1;
+        assert_saturated(&client, &base, tenth).await;
+        drop(active[1].take());
+        tokio::time::timeout(WAIT, gates[1].stopped.notified())
+            .await
+            .unwrap();
+        wait_idle(&state, 1).await;
+        drop(
+            seed_named_range_stress_track(
+                &state,
+                &format!("track-{tenth}"),
+                format!("{upstream_base}/{tenth}"),
+                total,
+            )
+            .await,
+        );
+        gates[tenth].release.notify_one();
+        let recovered = client
+            .get(format!("{base}/track-{tenth}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        let recovered = tokio::time::timeout(WAIT, recovered.bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.len() as u64, total);
+        assert!(recovered.iter().all(|byte| *byte == tenth as u8));
+        tokio::time::timeout(WAIT, gates[tenth].stopped.notified())
+            .await
+            .unwrap();
+        wait_idle(&state, tenth).await;
+        assert!(!state.audio_tracks.lock().unwrap().contains_key("track-1"));
+
+        for (id, response) in active.into_iter().enumerate().skip(2) {
+            drop(response);
+            tokio::time::timeout(WAIT, gates[id].stopped.notified())
+                .await
+                .unwrap();
+            wait_idle(&state, id).await;
+        }
+        drop(ninth_response);
+        tokio::time::timeout(WAIT, gates[ninth].stopped.notified())
+            .await
+            .unwrap();
+        wait_idle(&state, ninth).await;
+        {
+            let map = state.audio_tracks.lock().unwrap();
+            assert_eq!(map.len(), AUDIO_TRACK_CACHE_CAP);
+            for entry in map.values() {
+                assert_eq!(Arc::strong_count(&entry.track), 1);
+                assert_eq!(
+                    entry.track.range_slots.available_permits(),
+                    AUDIO_RANGE_CONCURRENCY
+                );
+                assert!(entry.track.prefix_fill.try_lock().is_ok());
+            }
+        }
+        assert_eq!(
+            state
+                .fixture_audio_resolver_attempts
+                .as_ref()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+        server.abort();
+        upstream_server.abort();
+        let _ = server.await;
+        let _ = upstream_server.await;
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

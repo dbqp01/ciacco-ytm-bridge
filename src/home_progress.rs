@@ -21,6 +21,7 @@ use super::{
 const MAX_SHELVES: usize = 32;
 const MAX_ROWS: usize = 256;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
+pub(super) const PROTOCOL_VERSION: u32 = 1;
 
 pub(super) struct DeferredHomeTracks {
     pub(super) shelf_id: &'static str,
@@ -99,13 +100,25 @@ impl PreparedHome {
 }
 
 fn ensure_guest(state: &AppState, generation: u64) -> io::Result<()> {
-    if state.has_session() || state.auth_generation.load(Ordering::Acquire) != generation {
+    let runtime = state
+        .auth
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.has_session()
+        || runtime.state == "pending"
+        || state.auth_generation.load(Ordering::Acquire) != generation
+    {
         Err(io::Error::other(
             "Home progress requires the same guest session",
         ))
     } else {
         Ok(())
     }
+}
+
+/// The same guest-session gate used by streaming Home, exposed only to management health.
+pub(super) fn available(state: &AppState, generation: u64) -> bool {
+    state.home_progress_enabled && ensure_guest(state, generation).is_ok()
 }
 
 fn read_completed(state: &AppState, generation: u64) -> Option<PluginHomeFeed> {
@@ -349,6 +362,87 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
         headers
+    }
+
+    #[tokio::test]
+    async fn neutral_fixture_matches_ndjson_records_and_home_route_errors() {
+        use axum::response::IntoResponse;
+
+        let contract: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/bridge-v1-contract.json")).unwrap();
+        let home = &contract["homeProgress"];
+        let mut original = track("Track_A", "Original", 1000);
+        original.artists = vec!["Synthetic Artist".into()];
+        let preview = PluginHomeFeed {
+            shelves: vec![PluginHomeShelf {
+                id: "synthetic".into(),
+                title: "Synthetic".into(),
+                subtitle: String::new(),
+                items: vec![PluginSearchItem::Track(original.clone())],
+                library: false,
+            }],
+        };
+        let mut complete = preview.clone();
+        original.title = "Enriched".into();
+        original.duration_ms = 2000;
+        enrich_existing_rows(&mut complete.shelves[0].items, vec![original]);
+        let encoded_preview = encode("preview", &preview).unwrap();
+        let encoded_complete = encode("complete", &complete).unwrap();
+        for (phase, bytes) in [
+            ("preview", &encoded_preview),
+            ("complete", &encoded_complete),
+        ] {
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(bytes).unwrap(),
+                home["records"][phase]
+            );
+        }
+        let output = response(Body::from_stream(stream::iter([
+            Ok::<_, io::Error>(encoded_preview),
+            Ok(encoded_complete),
+        ])));
+        assert_eq!(
+            output.headers()[header::CONTENT_TYPE],
+            home["contentType"].as_str().unwrap()
+        );
+        assert_eq!(
+            output.headers()[header::CACHE_CONTROL],
+            home["cacheControl"].as_str().unwrap()
+        );
+
+        let disabled = handle(State(state(false)), auth()).await.err().unwrap();
+        let pending = state(true);
+        pending.auth.lock().unwrap().state = "pending".into();
+        let conflict = handle(State(pending), auth()).await.err().unwrap();
+        let state = state(true);
+        let mut large = self::pending();
+        large.feed.shelves[0].title = "x".repeat(MAX_RECORD_BYTES);
+        let too_large = finished_response(state, 0, large, true).err().unwrap();
+        for (name, error) in [
+            ("progress-disabled", disabled),
+            ("progress-session-conflict", conflict),
+            ("progress-record-too-large", too_large),
+        ] {
+            let entry = contract["errorResponses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            let response = error.into_response();
+            assert_eq!(
+                u64::from(response.status().as_u16()),
+                entry["status"].as_u64().unwrap()
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                entry["body"]
+            );
+        }
     }
 
     #[test]

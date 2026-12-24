@@ -58,7 +58,11 @@ No hereda permisos sobre letras, home (incluido progress), biblioteca,
 cuentas, portadas, media cacheada, ni otros métodos o rutas (HEAD incluido).
 El resolvedor devuelve al consumidor secundario su propio Bearer restringido
 y una URL de audio dentro del alcance; nunca la credencial de gestión.
-Solo la credencial de gestión obtiene `authenticated` y `authMethod` en health.
+Solo la credencial de gestión obtiene `authenticated`, `authMethod` y `ytDlp`
+en health. Con `YTM_HOME_PROGRESS=1` y una sesión invitada estable, health de
+gestión anuncia `extensions: {"homeProgress":1}`. En caso contrario (incluido
+inicio de sesión pendiente) omite `extensions`. El probe público y el consumidor
+restringido nunca reciben ese descriptor ni detalles de cuenta/backend.
 
 Los errores HTTP conservan `error` para clientes v1 y añaden `code`
 camelCase y, cuando corresponde, `retryAfterMs`. Los códigos
@@ -78,6 +82,11 @@ Si ningún origen devuelve secciones útiles, el error de origen accionable
 que el snapshot de presentación quedó finalizado, no que todos los orígenes
 respondieron correctamente. Una desconexión cancela la actualización pendiente;
 un cambio de generación de autenticación impide emitir o guardar ese snapshot.
+El descriptor está desactivado por defecto. El host negocia solo con sus permisos
+de Home y Health y el Bearer de gestión; versión desconocida o ausencia implica
+el contrato `GET /v1/home` original. El fixture neutral compartido en
+[`fixtures/bridge-v1-contract.json`](../fixtures/bridge-v1-contract.json) fija
+ejemplos de health, errores y NDJSON para pruebas de interoperabilidad.
 
 POST /v1/streams/resolve acepta `forceRefresh: true` opcional para solicitar
 una resolución fresca del ID exacto; el contenido completo ya cacheado por

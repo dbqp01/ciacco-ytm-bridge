@@ -1,9 +1,10 @@
 # Contrato de integración con Ciacco
 
 Auditoría estática de `ciacco-core` y escritorio en Ciacco v5, commit
-`2fe70857`; referencia del bridge: `b8c4ede` (Ola 1). **No es un cambio
-implementado en Ciacco ni una prueba de red/reproducción real.** Las propuestas
-son extensiones de la API v1, no un reemplazo del contrato existente.
+`2fe70857`; referencia inicial del bridge: `b8c4ede` (Ola 1). Ola 3 implementa
+el anuncio de Home progresivo del lado del bridge y fija ejemplos de protocolo
+neutrales; el consumo por el host se verifica en su repositorio. **No es una
+prueba de red/reproducción real.** Se mantiene la API v1.
 
 ## 1. Frontera y permisos (vigente)
 
@@ -34,12 +35,13 @@ sesión autenticada a partir de health público ni usarlo para autorizar.
 | Límite de consultas | 429 | `rateLimited` |
 | URL/medio obsoleto | 410 | `staleStream` |
 | Fallo upstream | 502 | `upstreamUnavailable` |
+| Capacidad de audio activa saturada | 503 | `upstreamUnavailable` + `Retry-After: 1` y `retryAfterMs: 1000` |
 
-El bridge añade `code`, `retryable` y opcionalmente `retryAfterMs` al
+El bridge añade `code` y opcionalmente `retryAfterMs` al
 mensaje fijo v1 `error` (`src/api_error.rs`). Un 429 lleva también
 `Retry-After` (segundos); los clientes antiguos toleran campos adicionales.
 
-**Límite actual del host:** `HttpPluginAdapter::send_json_inner` en
+**Límite del host auditado antes de Ola 3:** `HttpPluginAdapter::send_json_inner` en
 `crates/ciacco-core/src/plugins/runtime_http.rs` (rama no exitosa,
 aprox. líneas 184–190) retorna `CoreError::Internal` con el estado HTTP,
 descarta el cuerpo antes de aplicar el límite de 4 MiB y no lee Retry-After.
@@ -83,12 +85,17 @@ fin de cuerpo fallido, no otro estado HTTP. El host debe conservar su
 protección existente contra bucles y tomar el número de muestras realmente
 entregadas como evidencia de reproducción.
 
-## 3. Home progresivo: estado y negociación futura
+## 3. Home progresivo: negociación versionada
 
 El contrato vigente es GET /v1/home y `PluginHomeFeed`. La extensión
 `src/home_progress.rs` del bridge expone GET /v1/home/progress solo con
 `YTM_HOME_PROGRESS=1`; requiere gestión autenticada y sesión invitada
-estable. Devuelve NDJSON `application/x-ndjson`, `Cache-Control: no-store`,
+estable, sin inicio de sesión pendiente. De forma aditiva, GET /v1/health
+anuncia `extensions: {"homeProgress":1}` únicamente a gestión y cuando se
+cumplen esas mismas condiciones. Los probes públicos y restringidos no reciben
+esta extensión, estado de cuenta ni disponibilidad del backend. El valor es
+un entero de versión; su ausencia o un valor desconocido significa Home v1.
+Devuelve NDJSON `application/x-ndjson`, `Cache-Control: no-store`,
 una pareja ordenada `{phase:"preview",feed:…}` y
 `{phase:"complete",feed:…}`, o solo complete si la caché ya está resuelta.
 El registro termina con LF, es de como máximo 1 MiB y admite hasta 32
@@ -100,7 +107,7 @@ cancele inmediatamente. No interpretar preview o cierre prematuro como
 inventario completo. El endpoint devuelve error si está desactivado o
 deja de ser invitado.
 
-**Dónde integrar en Ciacco (aún no hecho):**
+**Puntos de integración auditados antes de Ola 3:**
 
 | Archivo / símbolo | Estado vigente |
 | --- | --- |
@@ -113,11 +120,11 @@ deja de ser invitado.
 | `desktop/src/core_bridge.h` (pluginHomeReady/Failed, m_pluginHomeRequests) | Señal final por proveedor, no fase/generación. |
 | `desktop/qml/Store.qml::refreshPluginHome`, onPluginHomeReady/Failed, normalizePluginHome | Cache por fuente, guardas loading/existe; un final, sin ID explícito en señal QML. |
 
-**Extensión propuesta y criterios de aceptación:**
+**Extensión v1 y criterios de aceptación:**
 
 1. Conservar v1 sin cambios. Negociar extensión optativa por proveedor y
-   versión, por ejemplo un descriptor opcional de health de gestión
-   `extensions.homeProgress=1`, tras autorizar capacidad Home. No añadir
+   versión mediante el descriptor implementado de health de gestión
+   `extensions.homeProgress=1`, tras autorizar capacidades Home y Health. No añadir
    aún un valor desconocido al enum PluginCapability de un manifiesto v1
    publicado: un cliente antiguo podría rechazar todo el manifiesto.
    La negociación debe estar vinculada a origen, identidad del plugin y
@@ -131,25 +138,32 @@ deja de ser invitado.
    como catálogo final. Conservar límites de filas, comprobación de artwork,
    permisos y separación library/descubrimiento en cada fase, mediante helper
    común con GET /v1/home. Reemplazar en lugar de concatenar estantes.
-3. Pasar evento tipado `(providerId, requestId, phase, feed)` a desktop-ffi;
+3. **Pendiente en una ola de UX:** pasar evento tipado `(providerId, requestId, phase, feed)` a desktop-ffi;
    agregar cancelación explícita por request ID y combinarla con InternetLease
    en el futuro HTTP. No depender de cancelar spawn_blocking ya iniciado.
    Reutilizar el patrón de cancelación por ID de artist_browse, pero sin
    compartir su token ni invalidar otros proveedores por cambiar de artista.
-4. CoreBridge conserva el request ID hasta final/error/cancelación; QML
+4. **Pendiente en una ola de UX:** CoreBridge conserva el request ID hasta final/error/cancelación; QML
    actualiza únicamente el registro de ese proveedor y generación vigente.
    Invalida/cancela al sustituir una carga, desactivar plugin, cambiar cuenta
    o revocar Internet. Si se cancela por navegación, nunca aplicar una fase
    posterior; no cancelar otras cargas de biblioteca necesarias por defecto.
    El preview puede mantener visible el contenido, pero sigue loading/partial
    hasta complete. Un error tardío no borra la última vista válida.
-5. Ante ausencia de extensión, 404/409 antes de preview o respuesta inválida,
-   usar el Home v1 una sola vez si los permisos y generación siguen vigentes.
-   Si el usuario canceló, se recibió 429 o cambió la sesión, no iniciar
-   fallback por reflejo. En caída después de preview mantener parcial y
-   ofrecer recarga acotada; evitar dos consultas completas concurrentes.
-   Mantener Android y otros hosts con get_home v1 hasta acordar el contrato
-   de eventos/compatibilidad.
+5. **Consumo implementado en el host, final-only:** health de gestión tiene
+   un presupuesto de 1 s y el intento progresivo de 6 s. Se utiliza Home v1
+   una sola vez ante ausencia de extensión o respuesta 404/405/501 previa al
+   stream. Ante truncación, transporte, respuesta NDJSON inválida o demás
+   fallos elegibles se repite el health (hasta 1 s); solo se vuelve a Home v1
+   si sigue anunciando versión 1 invitado. Son terminales 401/403/409/429,
+   `authUnavailable`, 503 tipado con espera y cancelación. Se mantienen el
+   Bearer, origen, permisos e InternetLease; no se ejecutan dos cargas Home
+   concurrentes. El parser no publica preview: conserva el contrato de un
+   único resultado final con las capas UI/FFI y no añade un identificador de
+   generación de cuenta en la respuesta host. El segundo probe mitiga un
+   cambio de sesión observable, no elimina carreras TOCTOU o cambios de
+   generación que regresan al mismo estado. La cancelación de navegación y
+   publicación incremental requieren el contrato de eventos pendiente.
 
 ## 4. Radio, preferencias y transición local
 
@@ -195,6 +209,37 @@ solapamiento de páginas de repeticiones, preservar su orden e IDs exactos.
    un cross-check. No publicar hashes ni capacidades antes de disponer de
    artefactos reales probados.
 
-Estos pasos requieren una ola coordinada del repositorio Ciacco y del bridge;
-este documento no afirma que el host ya consuma Home progresivo o los errores
-tipados ni que se haya verificado el proveedor real.
+Los ejemplos neutrales de contrato se mantienen en
+[`fixtures/bridge-v1-contract.json`](../fixtures/bridge-v1-contract.json), y se
+copian byte por byte en los tests del host sin compartir implementación ni
+enlazar dependencias GPL. Incluyen errores HTTP y `Retry-After`, negociación
+health, registros NDJSON válidos y secuencias inválidas. Las verificaciones del
+host y del bridge se reportan por separado; esto no acredita un proveedor real.
+
+## Verificación de Ola 3
+
+Referencia bridge `2b4ab5a`; referencia host `2fe70857`. Los cambios del host
+se limitan a `crates/ciacco-core/src/plugins/` (runtime HTTP, módulos privados
+de errores y Home, y fixture). El fixture neutral compartido es idéntico:
+SHA-256 `7c811451fc7f32e8f8bf8f9e91a6e68bbbb5a3624ae47369db85a17f6af7ecaa`.
+
+| Gate | Resultado |
+|---|---|
+| Bridge `git diff --check` y `cargo fmt -- --check` | 0 |
+| Bridge `cargo clippy --all-targets --locked -- -D warnings` | 0, 5,91 s |
+| Bridge `cargo test --locked` | 107 correctas / 0 fallos / 0 ignoradas (0,74 s de tests; 35,78 s total) |
+| Bridge Clippy Android ARM64 | 0, 18,61 s |
+| Bridge Clippy Android x86_64 | 0, 10,23 s |
+| Host `cargo test -p ciacco-core --locked` | 600 correctas / 0 fallos / 2 ignoradas (11,68 s de tests; 160,22 s total) |
+| Host `git diff -- crates/ciacco-core/src/plugins/` y `git diff --check` acotado | 0 |
+
+El gate host emitió dos avisos preexistentes de `vendor/cpal` para WASAPI;
+no se modificó ese código. Cargo.toml, Cargo.lock y la huella del diff y
+estado fuera de la carpeta autorizada permanecieron idénticos. Revisión
+adversarial independiente sin bloqueantes tras corregir 503 con Retry-After,
+revalidación de Home tras fallo parcial y cancelación ambigua de cookies.
+Las pruebas usan datos sintéticos/loopback, no sesiones reales. Queda
+verificar compilación/enlazado y ejecución del servicio en Linux/macOS/Android
+TV, rutas y permisos en dispositivos reales, y señales Unix (SIGTERM,
+Ctrl+C); Android Clippy cruzado no verifica esas operaciones. No se ha
+modificado el perfil Release ni las dependencias en esta ola.

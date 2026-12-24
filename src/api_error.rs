@@ -333,6 +333,62 @@ mod tests {
         (status, headers, json)
     }
 
+    #[tokio::test]
+    async fn neutral_v1_fixture_matches_error_wire_contract_and_retry_parser() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../fixtures/bridge-v1-contract.json")).unwrap();
+        assert_eq!(fixture["schemaVersion"], 1);
+        for entry in fixture["errorResponses"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            let error = match name {
+                "local-auth-required" => ApiError::auth_required(),
+                "web-account-required" => ApiError::web_account_required(),
+                "account-unavailable" => ApiError::auth_unavailable(),
+                "rate-limited" => ApiError::rate_limited(1501),
+                "stale-stream" => ApiError::stale_stream(),
+                "upstream-unavailable" => ApiError::upstream_unavailable(),
+                "invalid-request" => ApiError::invalid_request("Invalid remoteId"),
+                "content-not-found" => ApiError::not_found("Content not found"),
+                // These route-specific errors are verified by middleware / Home tests.
+                "matching-forbidden"
+                | "proxy-saturated"
+                | "progress-disabled"
+                | "progress-session-conflict"
+                | "progress-record-too-large" => continue,
+                _ => panic!("unrecognized fixture case {name}"),
+            };
+            let (status, headers, body) = parts(error).await;
+            assert_eq!(
+                u64::from(status.as_u16()),
+                entry["status"].as_u64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(body, entry["body"], "{name}");
+            assert_eq!(
+                headers[header::CONTENT_TYPE],
+                entry["headers"]["content-type"].as_str().unwrap()
+            );
+            assert_eq!(
+                headers
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                entry["headers"]["retry-after"].as_str()
+            );
+        }
+        for entry in fixture["retryAfterCases"].as_array().unwrap() {
+            let now = httpdate::parse_http_date(entry["now"].as_str().unwrap()).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(entry["value"].as_str().unwrap()).unwrap(),
+            );
+            assert_eq!(
+                upstream_retry_after_ms(&headers, now),
+                entry["expectedMs"].as_u64().unwrap()
+            );
+        }
+    }
+
     #[test]
     fn stable_codes_are_camel_case_and_closed_to_the_contract() {
         let cases = [
