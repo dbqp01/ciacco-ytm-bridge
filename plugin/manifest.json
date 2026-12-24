@@ -1,7 +1,7 @@
 {
   "id": "yt-music",
   "name": "Streaming — YouTube Music",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "apiVersion": 1,
   "runtime": "http",
   "endpoint": "http://127.0.0.1:47910",
@@ -17,12 +17,12 @@
   "service": {
     "artifacts": [
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.6/ciacco-ytm-bridge.exe",
-        "sha256": "05ab048016f7220c5ab6e4bb3b95fdde20cbf8b60140057d740cf32c96cd5bbc",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.7/ciacco-ytm-bridge.exe",
+        "sha256": "345895c79d1de499900e71d2a4a1e6594a96c2e0b69ea84f05a59223eb15299b",
         "file": "ciacco-ytm-bridge.exe"
       },
       {
-        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.6/yt-dlp.exe",
+        "url": "https://github.com/dbqp01/ciacco-ytm-bridge/releases/download/v0.5.7/yt-dlp.exe",
         "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
         "file": "yt-dlp.exe"
       }

@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "ciacco-ytm-bridge"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "axum",
  "futures-util",
