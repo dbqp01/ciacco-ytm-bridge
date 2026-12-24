@@ -1,0 +1,1124 @@
+[
+  {
+    "variant": "baseline",
+    "round": 1,
+    "seed": {
+      "artistFirstPutVerified": 1,
+      "artistPopulation": 24,
+      "artistPopulationMisses": 0,
+      "artistSeedRetries": 45,
+      "artistWriteVerify": {
+        "count": 24,
+        "maxMs": 535.2287,
+        "p50Ms": 413.6147,
+        "p95Ms": 503.17100000000005
+      },
+      "coldArtistMiss": {
+        "count": 24,
+        "maxMs": 13.0378,
+        "p50Ms": 10.0526,
+        "p95Ms": 12.086500000000001
+      },
+      "coldArtistMisses": 24,
+      "coldLyricsMiss": {
+        "count": 24,
+        "maxMs": 12.9172,
+        "p50Ms": 10.8988,
+        "p95Ms": 12.633500000000002
+      },
+      "coldLyricsMisses": 24,
+      "empty": {
+        "privateBytes": 1912832,
+        "workingSetBytes": 7434240
+      },
+      "lyricsFirstPutVerified": 24,
+      "lyricsPopulation": 24,
+      "lyricsPopulationMisses": 0,
+      "lyricsSeedRetries": 0,
+      "lyricsWriteVerify": {
+        "count": 24,
+        "maxMs": 44.3119,
+        "p50Ms": 38.3429,
+        "p95Ms": 43.6306
+      },
+      "metadataBytes": 221564,
+      "metadataEntries": 48,
+      "seeded": {
+        "privateBytes": 2674688,
+        "workingSetBytes": 23605248
+      }
+    },
+    "restart": {
+      "afterRange": {
+        "privateBytes": 6033408,
+        "workingSetBytes": 13119488
+      },
+      "artistDiskHits": 24,
+      "artistDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "artistDiskMisses": 0,
+      "artistDiskRoute": {
+        "count": 24,
+        "maxMs": 25.4724,
+        "p50Ms": 19.9931,
+        "p95Ms": 23.358
+      },
+      "artistPopulation": 24,
+      "lyricsDiskHits": 24,
+      "lyricsDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsDiskMisses": 0,
+      "lyricsDiskRoute": {
+        "count": 24,
+        "maxMs": 18.5707,
+        "p50Ms": 13.8437,
+        "p95Ms": 16.5093
+      },
+      "lyricsPopulation": 24,
+      "lyricsRamHits": 24,
+      "lyricsRamMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsRamMisses": 0,
+      "lyricsRamOnlyRoute": {
+        "count": 24,
+        "maxMs": 0.441,
+        "p50Ms": 0.2696,
+        "p95Ms": 0.32830000000000004
+      },
+      "persisted": {
+        "privateBytes": 2703360,
+        "workingSetBytes": 10018816
+      },
+      "ram": {
+        "privateBytes": 2707456,
+        "workingSetBytes": 10031104
+      },
+      "range": [
+        {
+          "artificialDelayMs": 0,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 25.438,
+            "p50Ms": 4.994,
+            "p95Ms": 25.438
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 4.3425,
+            "p50Ms": 4.2183,
+            "p95Ms": 4.3425
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 6.3,
+            "p50Ms": 5.6188,
+            "p95Ms": 6.3
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 2.0087,
+            "p50Ms": 1.3967999999999998,
+            "p95Ms": 2.0087
+          }
+        },
+        {
+          "artificialDelayMs": 20,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 32.8136,
+            "p50Ms": 30.8953,
+            "p95Ms": 32.8136
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 2.8038999999999996,
+            "p50Ms": 2.5174,
+            "p95Ms": 2.8038999999999996
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 31.9168,
+            "p50Ms": 30.9743,
+            "p95Ms": 31.9168
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 29.3994,
+            "p50Ms": 29.1526,
+            "p95Ms": 29.3994
+          }
+        }
+      ],
+      "resolverCalls": 0,
+      "restart": {
+        "privateBytes": 1949696,
+        "workingSetBytes": 7630848
+      }
+    }
+  },
+  {
+    "variant": "candidate",
+    "round": 1,
+    "seed": {
+      "artistFirstPutVerified": 1,
+      "artistPopulation": 24,
+      "artistPopulationMisses": 0,
+      "artistSeedRetries": 23,
+      "artistWriteVerify": {
+        "count": 24,
+        "maxMs": 272.5707,
+        "p50Ms": 205.8179,
+        "p95Ms": 262.4333
+      },
+      "coldArtistMiss": {
+        "count": 24,
+        "maxMs": 12.6578,
+        "p50Ms": 10.0754,
+        "p95Ms": 12.6047
+      },
+      "coldArtistMisses": 24,
+      "coldLyricsMiss": {
+        "count": 24,
+        "maxMs": 22.994,
+        "p50Ms": 10.6985,
+        "p95Ms": 15.1134
+      },
+      "coldLyricsMisses": 24,
+      "empty": {
+        "privateBytes": 1961984,
+        "workingSetBytes": 7495680
+      },
+      "lyricsFirstPutVerified": 24,
+      "lyricsPopulation": 24,
+      "lyricsPopulationMisses": 0,
+      "lyricsSeedRetries": 0,
+      "lyricsWriteVerify": {
+        "count": 24,
+        "maxMs": 45.9614,
+        "p50Ms": 37.003800000000005,
+        "p95Ms": 42.6463
+      },
+      "metadataBytes": 221564,
+      "metadataEntries": 48,
+      "seeded": {
+        "privateBytes": 2740224,
+        "workingSetBytes": 23683072
+      }
+    },
+    "restart": {
+      "afterRange": {
+        "privateBytes": 5947392,
+        "workingSetBytes": 13320192
+      },
+      "artistDiskHits": 24,
+      "artistDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "artistDiskMisses": 0,
+      "artistDiskRoute": {
+        "count": 24,
+        "maxMs": 25.645899999999997,
+        "p50Ms": 20.7074,
+        "p95Ms": 23.1331
+      },
+      "artistPopulation": 24,
+      "lyricsDiskHits": 24,
+      "lyricsDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsDiskMisses": 0,
+      "lyricsDiskRoute": {
+        "count": 24,
+        "maxMs": 16.6651,
+        "p50Ms": 14.175699999999999,
+        "p95Ms": 16.622999999999998
+      },
+      "lyricsPopulation": 24,
+      "lyricsRamHits": 24,
+      "lyricsRamMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsRamMisses": 0,
+      "lyricsRamOnlyRoute": {
+        "count": 24,
+        "maxMs": 0.4838,
+        "p50Ms": 0.2392,
+        "p95Ms": 0.3909
+      },
+      "persisted": {
+        "privateBytes": 2797568,
+        "workingSetBytes": 10113024
+      },
+      "ram": {
+        "privateBytes": 2797568,
+        "workingSetBytes": 10121216
+      },
+      "range": [
+        {
+          "artificialDelayMs": 0,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 5.0839,
+            "p50Ms": 4.825399999999999,
+            "p95Ms": 5.0839
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 5.096299999999999,
+            "p50Ms": 4.4605,
+            "p95Ms": 5.096299999999999
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 6.3026,
+            "p50Ms": 6.027699999999999,
+            "p95Ms": 6.3026
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 1.9083999999999999,
+            "p50Ms": 1.5672,
+            "p95Ms": 1.9083999999999999
+          }
+        },
+        {
+          "artificialDelayMs": 20,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 37.2323,
+            "p50Ms": 31.209899999999998,
+            "p95Ms": 37.2323
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 3.4206000000000003,
+            "p50Ms": 2.8847,
+            "p95Ms": 3.4206000000000003
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 46.438,
+            "p50Ms": 31.9202,
+            "p95Ms": 46.438
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 43.0563,
+            "p50Ms": 29.4337,
+            "p95Ms": 43.0563
+          }
+        }
+      ],
+      "resolverCalls": 0,
+      "restart": {
+        "privateBytes": 1949696,
+        "workingSetBytes": 7643136
+      }
+    }
+  },
+  {
+    "variant": "candidate",
+    "round": 2,
+    "seed": {
+      "artistFirstPutVerified": 5,
+      "artistPopulation": 24,
+      "artistPopulationMisses": 0,
+      "artistSeedRetries": 19,
+      "artistWriteVerify": {
+        "count": 24,
+        "maxMs": 261.1587,
+        "p50Ms": 207.3699,
+        "p95Ms": 249.7404
+      },
+      "coldArtistMiss": {
+        "count": 24,
+        "maxMs": 14.9207,
+        "p50Ms": 11.4587,
+        "p95Ms": 13.5165
+      },
+      "coldArtistMisses": 24,
+      "coldLyricsMiss": {
+        "count": 24,
+        "maxMs": 16.9102,
+        "p50Ms": 11.0739,
+        "p95Ms": 14.393899999999999
+      },
+      "coldLyricsMisses": 24,
+      "empty": {
+        "privateBytes": 1892352,
+        "workingSetBytes": 6950912
+      },
+      "lyricsFirstPutVerified": 24,
+      "lyricsPopulation": 24,
+      "lyricsPopulationMisses": 0,
+      "lyricsSeedRetries": 0,
+      "lyricsWriteVerify": {
+        "count": 24,
+        "maxMs": 44.9827,
+        "p50Ms": 38.3372,
+        "p95Ms": 44.7969
+      },
+      "metadataBytes": 221564,
+      "metadataEntries": 48,
+      "seeded": {
+        "privateBytes": 2719744,
+        "workingSetBytes": 8310784
+      }
+    },
+    "restart": {
+      "afterRange": {
+        "privateBytes": 5840896,
+        "workingSetBytes": 13139968
+      },
+      "artistDiskHits": 24,
+      "artistDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "artistDiskMisses": 0,
+      "artistDiskRoute": {
+        "count": 24,
+        "maxMs": 24.5961,
+        "p50Ms": 19.9147,
+        "p95Ms": 24.567
+      },
+      "artistPopulation": 24,
+      "lyricsDiskHits": 24,
+      "lyricsDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsDiskMisses": 0,
+      "lyricsDiskRoute": {
+        "count": 24,
+        "maxMs": 17.1583,
+        "p50Ms": 14.1431,
+        "p95Ms": 17.0038
+      },
+      "lyricsPopulation": 24,
+      "lyricsRamHits": 24,
+      "lyricsRamMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsRamMisses": 0,
+      "lyricsRamOnlyRoute": {
+        "count": 24,
+        "maxMs": 0.4271,
+        "p50Ms": 0.26870000000000005,
+        "p95Ms": 0.3546
+      },
+      "persisted": {
+        "privateBytes": 2699264,
+        "workingSetBytes": 10027008
+      },
+      "ram": {
+        "privateBytes": 2699264,
+        "workingSetBytes": 10035200
+      },
+      "range": [
+        {
+          "artificialDelayMs": 0,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 9.114,
+            "p50Ms": 5.393700000000001,
+            "p95Ms": 9.114
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 4.9851,
+            "p50Ms": 4.6488,
+            "p95Ms": 4.9851
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 7.364000000000001,
+            "p50Ms": 6.1453,
+            "p95Ms": 7.364000000000001
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 2.3789000000000002,
+            "p50Ms": 1.4965,
+            "p95Ms": 2.3789000000000002
+          }
+        },
+        {
+          "artificialDelayMs": 20,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 32.5434,
+            "p50Ms": 31.521,
+            "p95Ms": 32.5434
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 15.0186,
+            "p50Ms": 2.8454,
+            "p95Ms": 15.0186
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 48.2352,
+            "p50Ms": 43.1747,
+            "p95Ms": 48.2352
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 45.3898,
+            "p50Ms": 29.6425,
+            "p95Ms": 45.3898
+          }
+        }
+      ],
+      "resolverCalls": 0,
+      "restart": {
+        "privateBytes": 1929216,
+        "workingSetBytes": 7618560
+      }
+    }
+  },
+  {
+    "variant": "baseline",
+    "round": 2,
+    "seed": {
+      "artistFirstPutVerified": 4,
+      "artistPopulation": 24,
+      "artistPopulationMisses": 0,
+      "artistSeedRetries": 20,
+      "artistWriteVerify": {
+        "count": 24,
+        "maxMs": 253.59320000000002,
+        "p50Ms": 204.14509999999999,
+        "p95Ms": 246.26229999999998
+      },
+      "coldArtistMiss": {
+        "count": 24,
+        "maxMs": 14.5785,
+        "p50Ms": 11.502500000000001,
+        "p95Ms": 13.9293
+      },
+      "coldArtistMisses": 24,
+      "coldLyricsMiss": {
+        "count": 24,
+        "maxMs": 13.8179,
+        "p50Ms": 11.3591,
+        "p95Ms": 13.528699999999999
+      },
+      "coldLyricsMisses": 24,
+      "empty": {
+        "privateBytes": 1884160,
+        "workingSetBytes": 6942720
+      },
+      "lyricsFirstPutVerified": 24,
+      "lyricsPopulation": 24,
+      "lyricsPopulationMisses": 0,
+      "lyricsSeedRetries": 0,
+      "lyricsWriteVerify": {
+        "count": 24,
+        "maxMs": 44.386,
+        "p50Ms": 36.760099999999994,
+        "p95Ms": 44.1758
+      },
+      "metadataBytes": 221564,
+      "metadataEntries": 48,
+      "seeded": {
+        "privateBytes": 2564096,
+        "workingSetBytes": 8216576
+      }
+    },
+    "restart": {
+      "afterRange": {
+        "privateBytes": 6729728,
+        "workingSetBytes": 13352960
+      },
+      "artistDiskHits": 24,
+      "artistDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "artistDiskMisses": 0,
+      "artistDiskRoute": {
+        "count": 24,
+        "maxMs": 24.047099999999997,
+        "p50Ms": 20.522,
+        "p95Ms": 23.426099999999998
+      },
+      "artistPopulation": 24,
+      "lyricsDiskHits": 24,
+      "lyricsDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsDiskMisses": 0,
+      "lyricsDiskRoute": {
+        "count": 24,
+        "maxMs": 18.378800000000002,
+        "p50Ms": 14.3171,
+        "p95Ms": 17.906499999999998
+      },
+      "lyricsPopulation": 24,
+      "lyricsRamHits": 24,
+      "lyricsRamMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsRamMisses": 0,
+      "lyricsRamOnlyRoute": {
+        "count": 24,
+        "maxMs": 0.3766,
+        "p50Ms": 0.2705,
+        "p95Ms": 0.36019999999999996
+      },
+      "persisted": {
+        "privateBytes": 2797568,
+        "workingSetBytes": 10055680
+      },
+      "ram": {
+        "privateBytes": 2797568,
+        "workingSetBytes": 10063872
+      },
+      "range": [
+        {
+          "artificialDelayMs": 0,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 6.5366,
+            "p50Ms": 4.701300000000001,
+            "p95Ms": 6.5366
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 4.9912,
+            "p50Ms": 4.5923,
+            "p95Ms": 4.9912
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 20.3445,
+            "p50Ms": 6.293199999999999,
+            "p95Ms": 20.3445
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 15.7522,
+            "p50Ms": 1.6679,
+            "p95Ms": 15.7522
+          }
+        },
+        {
+          "artificialDelayMs": 20,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 43.3413,
+            "p50Ms": 31.7683,
+            "p95Ms": 43.3413
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 14.3582,
+            "p50Ms": 2.332,
+            "p95Ms": 14.3582
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 43.8981,
+            "p50Ms": 32.249,
+            "p95Ms": 43.8981
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 31.769699999999997,
+            "p50Ms": 29.5399,
+            "p95Ms": 31.769699999999997
+          }
+        }
+      ],
+      "resolverCalls": 0,
+      "restart": {
+        "privateBytes": 1941504,
+        "workingSetBytes": 7618560
+      }
+    }
+  },
+  {
+    "variant": "baseline",
+    "round": 3,
+    "seed": {
+      "artistFirstPutVerified": 1,
+      "artistPopulation": 24,
+      "artistPopulationMisses": 0,
+      "artistSeedRetries": 23,
+      "artistWriteVerify": {
+        "count": 24,
+        "maxMs": 252.3513,
+        "p50Ms": 208.5983,
+        "p95Ms": 250.62529999999998
+      },
+      "coldArtistMiss": {
+        "count": 24,
+        "maxMs": 15.7453,
+        "p50Ms": 11.2531,
+        "p95Ms": 13.783999999999999
+      },
+      "coldArtistMisses": 24,
+      "coldLyricsMiss": {
+        "count": 24,
+        "maxMs": 13.7877,
+        "p50Ms": 11.7941,
+        "p95Ms": 13.6942
+      },
+      "coldLyricsMisses": 24,
+      "empty": {
+        "privateBytes": 1871872,
+        "workingSetBytes": 6930432
+      },
+      "lyricsFirstPutVerified": 24,
+      "lyricsPopulation": 24,
+      "lyricsPopulationMisses": 0,
+      "lyricsSeedRetries": 0,
+      "lyricsWriteVerify": {
+        "count": 24,
+        "maxMs": 44.9048,
+        "p50Ms": 37.193400000000004,
+        "p95Ms": 43.2261
+      },
+      "metadataBytes": 221564,
+      "metadataEntries": 48,
+      "seeded": {
+        "privateBytes": 2678784,
+        "workingSetBytes": 8245248
+      }
+    },
+    "restart": {
+      "afterRange": {
+        "privateBytes": 6033408,
+        "workingSetBytes": 13123584
+      },
+      "artistDiskHits": 24,
+      "artistDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "artistDiskMisses": 0,
+      "artistDiskRoute": {
+        "count": 24,
+        "maxMs": 22.928,
+        "p50Ms": 19.0625,
+        "p95Ms": 22.4834
+      },
+      "artistPopulation": 24,
+      "lyricsDiskHits": 24,
+      "lyricsDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsDiskMisses": 0,
+      "lyricsDiskRoute": {
+        "count": 24,
+        "maxMs": 18.5879,
+        "p50Ms": 14.1243,
+        "p95Ms": 16.9482
+      },
+      "lyricsPopulation": 24,
+      "lyricsRamHits": 24,
+      "lyricsRamMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsRamMisses": 0,
+      "lyricsRamOnlyRoute": {
+        "count": 24,
+        "maxMs": 0.4697,
+        "p50Ms": 0.27999999999999997,
+        "p95Ms": 0.3778
+      },
+      "persisted": {
+        "privateBytes": 2703360,
+        "workingSetBytes": 10022912
+      },
+      "ram": {
+        "privateBytes": 2703360,
+        "workingSetBytes": 10031104
+      },
+      "range": [
+        {
+          "artificialDelayMs": 0,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 17.5845,
+            "p50Ms": 4.6521,
+            "p95Ms": 17.5845
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 4.6307,
+            "p50Ms": 4.2394,
+            "p95Ms": 4.6307
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 20.0894,
+            "p50Ms": 5.806500000000001,
+            "p95Ms": 20.0894
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 15.4587,
+            "p50Ms": 1.4511999999999998,
+            "p95Ms": 15.4587
+          }
+        },
+        {
+          "artificialDelayMs": 20,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 39.8114,
+            "p50Ms": 30.4175,
+            "p95Ms": 39.8114
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 2.5048000000000004,
+            "p50Ms": 2.2709,
+            "p95Ms": 2.5048000000000004
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 44.909200000000006,
+            "p50Ms": 32.158199999999994,
+            "p95Ms": 44.909200000000006
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 43.740300000000005,
+            "p50Ms": 29.740699999999997,
+            "p95Ms": 43.740300000000005
+          }
+        }
+      ],
+      "resolverCalls": 0,
+      "restart": {
+        "privateBytes": 1949696,
+        "workingSetBytes": 7614464
+      }
+    }
+  },
+  {
+    "variant": "candidate",
+    "round": 3,
+    "seed": {
+      "artistFirstPutVerified": 4,
+      "artistPopulation": 24,
+      "artistPopulationMisses": 0,
+      "artistSeedRetries": 20,
+      "artistWriteVerify": {
+        "count": 24,
+        "maxMs": 258.9209,
+        "p50Ms": 198.5984,
+        "p95Ms": 247.3888
+      },
+      "coldArtistMiss": {
+        "count": 24,
+        "maxMs": 12.4605,
+        "p50Ms": 11.8184,
+        "p95Ms": 12.4473
+      },
+      "coldArtistMisses": 24,
+      "coldLyricsMiss": {
+        "count": 24,
+        "maxMs": 12.2101,
+        "p50Ms": 10.8436,
+        "p95Ms": 12.1412
+      },
+      "coldLyricsMisses": 24,
+      "empty": {
+        "privateBytes": 1884160,
+        "workingSetBytes": 6938624
+      },
+      "lyricsFirstPutVerified": 24,
+      "lyricsPopulation": 24,
+      "lyricsPopulationMisses": 0,
+      "lyricsSeedRetries": 0,
+      "lyricsWriteVerify": {
+        "count": 24,
+        "maxMs": 41.768,
+        "p50Ms": 36.5362,
+        "p95Ms": 40.931599999999996
+      },
+      "metadataBytes": 221564,
+      "metadataEntries": 48,
+      "seeded": {
+        "privateBytes": 2576384,
+        "workingSetBytes": 8257536
+      }
+    },
+    "restart": {
+      "afterRange": {
+        "privateBytes": 6164480,
+        "workingSetBytes": 13213696
+      },
+      "artistDiskHits": 24,
+      "artistDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "artistDiskMisses": 0,
+      "artistDiskRoute": {
+        "count": 24,
+        "maxMs": 27.3,
+        "p50Ms": 17.999000000000002,
+        "p95Ms": 25.5237
+      },
+      "artistPopulation": 24,
+      "lyricsDiskHits": 24,
+      "lyricsDiskMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsDiskMisses": 0,
+      "lyricsDiskRoute": {
+        "count": 24,
+        "maxMs": 19.3991,
+        "p50Ms": 14.4208,
+        "p95Ms": 16.523300000000003
+      },
+      "lyricsPopulation": 24,
+      "lyricsRamHits": 24,
+      "lyricsRamMissLatency": {
+        "count": 0,
+        "maxMs": null,
+        "p50Ms": null,
+        "p95Ms": null
+      },
+      "lyricsRamMisses": 0,
+      "lyricsRamOnlyRoute": {
+        "count": 24,
+        "maxMs": 0.46030000000000004,
+        "p50Ms": 0.187,
+        "p95Ms": 0.4412
+      },
+      "persisted": {
+        "privateBytes": 2846720,
+        "workingSetBytes": 10149888
+      },
+      "ram": {
+        "privateBytes": 2859008,
+        "workingSetBytes": 10170368
+      },
+      "range": [
+        {
+          "artificialDelayMs": 0,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 4.2798,
+            "p50Ms": 2.2904,
+            "p95Ms": 4.2798
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 3.2914,
+            "p50Ms": 2.3817999999999997,
+            "p95Ms": 3.2914
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 4.1419,
+            "p50Ms": 3.7440999999999995,
+            "p95Ms": 4.1419
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 1.4238,
+            "p50Ms": 1.0617999999999999,
+            "p95Ms": 1.4238
+          }
+        },
+        {
+          "artificialDelayMs": 20,
+          "coldFirst206": {
+            "count": 6,
+            "maxMs": 44.9106,
+            "p50Ms": 31.3084,
+            "p95Ms": 44.9106
+          },
+          "coldPerPairBytes": 65536,
+          "coldPerPairHits": 1,
+          "pairs": 6,
+          "upstreamBytes": 1966080,
+          "upstreamHits": 12,
+          "warmFirst206": {
+            "count": 6,
+            "maxMs": 3.4682,
+            "p50Ms": 2.5314,
+            "p95Ms": 3.4682
+          },
+          "warmFirstPerPairBytes": 0,
+          "warmFirstPerPairHits": 0,
+          "warmupPerPairBytes": 262144,
+          "warmupPerPairHits": 1,
+          "warmupPlusFirst206": {
+            "count": 6,
+            "maxMs": 33.960300000000004,
+            "p50Ms": 32.2771,
+            "p95Ms": 33.960300000000004
+          },
+          "warmupPost": {
+            "count": 6,
+            "maxMs": 30.4921,
+            "p50Ms": 30.2909,
+            "p95Ms": 30.4921
+          }
+        }
+      ],
+      "resolverCalls": 0,
+      "restart": {
+        "privateBytes": 1986560,
+        "workingSetBytes": 7684096
+      }
+    }
+  }
+]

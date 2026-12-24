@@ -87,6 +87,23 @@ Diferencia frente al baseline enlazado: +328.784 bytes (+2,49 %).
 El ejecutable permanece como resultado local de Cargo en
 `target/aarch64-linux-android/release/ciacco-ytm-bridge`, no publicado.
 
+## Ola 5: verificación de enlace del candidato
+
+Candidato integrado sobre `bc0d7c9` (sin commits de la ola):
+`cargo build --release --locked --target aarch64-linux-android` con el
+mismo NDK **30.0.16248370** y API 21: exit **0**, 62,86 s con dependencias
+en caché. `llvm-readelf -h -l -d -n` exit 0; ELF64 little-endian AArch64
+PIE con intérprete `/system/bin/linker64`; nota Android API 21 / r30 /
+16248370; los tres segmentos LOAD conservan alineación 0x4000 (16 KiB).
+DT_NEEDED: solo `libdl.so`, `libm.so`, `libc.so`; BIND_NOW, sin RPATH
+ni RUNPATH.
+
+Tamaño **13.526.296 bytes** (656 bytes menos frente al binario de Ola 4).
+SHA-256:
+`bf6838dee4307a223ef620930fa699873e231e7c63f6888f607e587d3c8752e4`.
+`git diff --exit-code -- Cargo.toml Cargo.lock` exit 0; no cambios de
+dependencias. No publicado ni ejecutado en dispositivo físico.
+
 ## Contrato de arranque seguro
 
 En Android y Android TV, el integrador debe proporcionar un directorio

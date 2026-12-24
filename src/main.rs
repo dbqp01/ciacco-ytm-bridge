@@ -2234,6 +2234,12 @@ async fn health(
     if bearer_authorized(&state.bearer_token, &headers) {
         let generation = state.auth_generation.load(Ordering::Acquire);
         let auth = state.auth_status();
+        let mut extensions = serde_json::Map::new();
+        // A held permit is only transient saturation, not lack of support.
+        // Warmup is a separate capability from guest-only Home progress.
+        if !state.audio_warmup_slot.is_closed() {
+            extensions.insert("streamWarmup".into(), json!(1));
+        }
         body["authenticated"] = json!(auth.authenticated);
         body["authMethod"] = json!(auth.method);
         body["ytDlp"] = json!(state.yt_dlp_bin.is_some());
@@ -2243,17 +2249,25 @@ async fn health(
         {
             match home_progress::protocol_requested(&headers) {
                 Some(home_progress::PROTOCOL_VERSION) => {
-                    body["extensions"] = json!({ "homeProgress": home_progress::PROTOCOL_VERSION });
+                    extensions.insert(
+                        "homeProgress".into(),
+                        json!(home_progress::PROTOCOL_VERSION),
+                    );
                 }
                 Some(home_progress::CONDITIONAL_PROTOCOL_VERSION) => {
                     if let Some(token) = home_progress::generation_token(&state, generation) {
-                        body["extensions"] =
-                            json!({ "homeProgress": home_progress::CONDITIONAL_PROTOCOL_VERSION });
+                        extensions.insert(
+                            "homeProgress".into(),
+                            json!(home_progress::CONDITIONAL_PROTOCOL_VERSION),
+                        );
                         body["homeGeneration"] = json!(token);
                     }
                 }
                 _ => {}
             }
+        }
+        if !extensions.is_empty() {
+            body["extensions"] = Value::Object(extensions);
         }
     }
     let mut response_headers = HeaderMap::new();
@@ -8292,12 +8306,13 @@ mod tests {
             headers
         };
         let manager = request_headers(Some("test-token"));
-        assert!(health(State(state.clone()), manager.clone())
-            .await
-            .1
-             .0
-            .get("extensions")
-            .is_none());
+        let expected_warmup = &contract["streamWarmup"]["managementExtensions"];
+        let (_, Json(disabled)) = health(State(state.clone()), manager.clone()).await;
+        assert_eq!(disabled["extensions"], *expected_warmup);
+        let held = state.audio_warmup_slot.try_acquire().unwrap();
+        let (_, Json(busy)) = health(State(state.clone()), manager.clone()).await;
+        assert_eq!(busy["extensions"], *expected_warmup);
+        drop(held);
         Arc::get_mut(&mut state).unwrap().home_progress_enabled = true;
         for token in [None, Some("matching-only"), Some("invalid")] {
             let mut response = health(State(state.clone()), request_headers(token))
@@ -8348,28 +8363,32 @@ mod tests {
             header::HeaderValue::from_static("2"),
         );
         let (_, Json(body)) = health(State(state.clone()), malformed).await;
-        assert!(body.get("extensions").is_none());
+        assert_eq!(body["extensions"], *expected_warmup);
         assert!(body.get("homeGeneration").is_none());
 
         state.auth.lock().unwrap().state = "pending".into();
-        assert!(health(State(state.clone()), manager.clone())
-            .await
-            .1
-             .0
-            .get("extensions")
-            .is_none());
+        let (_, Json(pending_legacy)) = health(State(state.clone()), manager.clone()).await;
+        assert_eq!(pending_legacy["extensions"], *expected_warmup);
         let (_, Json(pending)) = health(State(state.clone()), v2).await;
+        assert_eq!(pending["extensions"], *expected_warmup);
         assert!(pending.get("homeGeneration").is_none());
         state.auth.lock().unwrap().state = "idle".into();
         state.has_oauth.store(true, Ordering::Release);
         let oauth = health(State(state.clone()), manager.clone()).await.1 .0;
         assert_eq!(oauth["authMethod"], "oauth");
-        assert!(oauth.get("extensions").is_none());
+        assert_eq!(oauth["extensions"], *expected_warmup);
         state.has_oauth.store(false, Ordering::Release);
         state.has_cookie.store(true, Ordering::Release);
-        let cookie = health(State(state.clone()), manager).await.1 .0;
+        let cookie = health(State(state.clone()), manager.clone()).await.1 .0;
         assert_eq!(cookie["authMethod"], "cookies");
-        assert!(cookie.get("extensions").is_none());
+        assert_eq!(cookie["extensions"], *expected_warmup);
+        state.audio_warmup_slot.close();
+        let (_, Json(unavailable)) = health(State(state.clone()), manager.clone()).await;
+        assert!(unavailable.get("extensions").is_none());
+        // Closing the warmup worker does not disable independent Home v1.
+        state.has_cookie.store(false, Ordering::Release);
+        let (_, Json(home_only)) = health(State(state.clone()), manager).await;
+        assert_eq!(home_only["extensions"], json!({"homeProgress": 1}));
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -10542,6 +10561,40 @@ mod tests {
         (base, server)
     }
 
+    fn warmup_contract_case(name: &str) -> Value {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../fixtures/bridge-v1-contract.json")).unwrap();
+        assert_eq!(fixture["streamWarmup"]["method"], "POST");
+        assert_eq!(fixture["streamWarmup"]["path"], "/v1/streams/warmup");
+        assert_eq!(fixture["streamWarmup"]["maxWarmedBytes"], AUDIO_CHUNK_BYTES);
+        fixture["streamWarmup"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == name)
+            .unwrap()
+            .clone()
+    }
+
+    async fn assert_warmup_contract(response: reqwest::Response, case: &Value) {
+        assert_eq!(
+            u64::from(response.status().as_u16()),
+            case["status"].as_u64().unwrap()
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            case["headers"]["content-type"].as_str().unwrap()
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            case["headers"]["retry-after"].as_str()
+        );
+        assert_eq!(response.json::<Value>().await.unwrap(), case["body"]);
+    }
+
     #[tokio::test]
     async fn warmup_is_explicit_scoped_and_reuses_validated_prefix_on_playback() {
         let total = AUDIO_CHUNK_BYTES as usize + 8;
@@ -10565,28 +10618,43 @@ mod tests {
         drop(seed_named_range_stress_track(&state, "warm-target", url.clone(), total as u64).await);
         let (base, server) = start_warmup_fixture(state.clone()).await;
         let endpoint = format!("{base}/v1/streams/warmup");
-        let restricted = client
+        let unauthorized = warmup_contract_case("unauthorized");
+        let response = client
             .post(&endpoint)
-            .bearer_auth("matching-only")
-            .json(&json!({"remoteId":"warm-target"}))
+            .json(&unauthorized["request"])
             .send()
             .await
             .unwrap();
-        assert_eq!(restricted.status(), StatusCode::FORBIDDEN);
+        assert_warmup_contract(response, &unauthorized).await;
+        let invalid = warmup_contract_case("invalid-id");
+        let response = client
+            .post(&endpoint)
+            .bearer_auth("test-token")
+            .json(&invalid["request"])
+            .send()
+            .await
+            .unwrap();
+        assert_warmup_contract(response, &invalid).await;
+        let restricted_case = warmup_contract_case("restricted");
+        let restricted = client
+            .post(&endpoint)
+            .bearer_auth("matching-only")
+            .json(&restricted_case["request"])
+            .send()
+            .await
+            .unwrap();
+        assert_warmup_contract(restricted, &restricted_case).await;
         assert_eq!(hits.load(Ordering::Relaxed), 0);
         for _ in 0..2 {
+            let case = warmup_contract_case("warm-prefix");
             let response = client
                 .post(&endpoint)
                 .bearer_auth("test-token")
-                .json(&json!({"remoteId":"warm-target","quality":"high"}))
+                .json(&case["request"])
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                response.json::<Value>().await.unwrap(),
-                json!({"ok":true,"warmedBytes": AUDIO_CHUNK_BYTES})
-            );
+            assert_warmup_contract(response, &case).await;
             assert_eq!(hits.load(Ordering::Relaxed), 1);
         }
         let first = client
@@ -10603,34 +10671,28 @@ mod tests {
         // Existing complete disk media does not require any remote warmup.
         std::fs::create_dir_all(dir.join("media")).unwrap();
         std::fs::write(dir.join("media").join("local.low.m4a"), [1u8, 2, 3]).unwrap();
+        let disk_case = warmup_contract_case("disk-complete");
         let local = client
             .post(&endpoint)
             .bearer_auth("test-token")
-            .json(&json!({"remoteId":"local","quality":"low"}))
+            .json(&disk_case["request"])
             .send()
             .await
             .unwrap();
-        assert_eq!(local.status(), StatusCode::OK);
-        assert_eq!(
-            local.json::<Value>().await.unwrap(),
-            json!({"ok":true,"warmedBytes":0})
-        );
+        assert_warmup_contract(local, &disk_case).await;
         assert!(!state.audio_tracks.lock().unwrap().contains_key("local"));
         // A zero-size announced stream is an error rather than a zero-byte
         // success (and no media request can be generated for its invalid range).
         drop(seed_named_range_stress_track(&state, "zero-stream", url, 0).await);
+        let zero_case = warmup_contract_case("zero-size");
         let zero = client
             .post(&endpoint)
             .bearer_auth("test-token")
-            .json(&json!({"remoteId":"zero-stream"}))
+            .json(&zero_case["request"])
             .send()
             .await
             .unwrap();
-        assert_eq!(zero.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            zero.json::<Value>().await.unwrap()["code"],
-            "upstreamUnavailable"
-        );
+        assert_warmup_contract(zero, &zero_case).await;
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         assert_eq!(state.audio_warmup_slot.available_permits(), 1);
         assert_eq!(
@@ -10663,6 +10725,7 @@ mod tests {
             .map(|id| audio_track_for(&state, &format!("foreground-{id}")).unwrap())
             .collect();
         let (base, server) = start_warmup_fixture(state.clone()).await;
+        let saturated_case = warmup_contract_case("saturated");
         for id in ["foreground-0", "warm-new"] {
             let denied = client
                 .post(format!("{base}/v1/streams/warmup"))
@@ -10671,12 +10734,7 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(denied.headers()[header::RETRY_AFTER], "1");
-            assert_eq!(
-                denied.json::<Value>().await.unwrap()["code"],
-                "upstreamUnavailable"
-            );
+            assert_warmup_contract(denied, &saturated_case).await;
         }
         assert!(!state.audio_tracks.lock().unwrap().contains_key("warm-new"));
         let foreground = audio_track_for(&state, "eighth-foreground").unwrap();
@@ -10893,18 +10951,36 @@ mod tests {
         drop(seed_named_range_stress_track(&state, "stale-stream", stale_url, 256).await);
         let (base, server) = start_warmup_fixture(state.clone()).await;
         let endpoint = format!("{base}/v1/streams/warmup");
+        let rate_case = warmup_contract_case("rate-limited");
         for _ in 0..2 {
             let rate = client
                 .post(&endpoint)
                 .bearer_auth("test-token")
-                .json(&json!({"remoteId":"rate-limited"}))
+                .json(&rate_case["request"])
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(rate.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                u64::from(rate.status().as_u16()),
+                rate_case["status"].as_u64().unwrap()
+            );
+            assert_eq!(
+                rate.headers()[header::CONTENT_TYPE],
+                rate_case["headers"]["content-type"].as_str().unwrap()
+            );
+            let retry_seconds = rate.headers()[header::RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
             let json: Value = rate.json().await.unwrap();
-            assert_eq!(json["code"], "rateLimited");
-            assert!((1..=30_001).contains(&json["retryAfterMs"].as_u64().unwrap()));
+            assert_eq!(json["code"], rate_case["body"]["code"]);
+            assert_eq!(json["error"], rate_case["body"]["error"]);
+            let retry_ms = json["retryAfterMs"].as_u64().unwrap();
+            assert!(
+                (1..=rate_case["body"]["retryAfterMs"].as_u64().unwrap() + 1).contains(&retry_ms)
+            );
+            assert_eq!(retry_seconds, retry_ms.div_ceil(1000));
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -10915,15 +10991,15 @@ mod tests {
                 .load(Ordering::SeqCst),
             0
         );
+        let stale_case = warmup_contract_case("stale-stream");
         let stale = client
             .post(&endpoint)
             .bearer_auth("test-token")
-            .json(&json!({"remoteId":"stale-stream"}))
+            .json(&stale_case["request"])
             .send()
             .await
             .unwrap();
-        assert_eq!(stale.status(), StatusCode::GONE);
-        assert_eq!(stale.json::<Value>().await.unwrap()["code"], "staleStream");
+        assert_warmup_contract(stale, &stale_case).await;
         assert_eq!(stale_hits.load(Ordering::Relaxed), 1);
         // The stale URL legitimately triggers one renewal attempt, blocked by
         // this fixture's guard before any real provider call.

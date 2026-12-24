@@ -8,13 +8,13 @@
       "authRequired": true,
       "serviceRunning": true
     },
-    "managementGuestExtensions": { "homeProgress": 1 }
+    "managementGuestExtensions": { "homeProgress": 1, "streamWarmup": 1 }
   },
   "homeGenerationV2": {
     "protocolHeader": "x-ciacco-home-protocol",
     "protocolRequest": "2",
     "generationHeader": "x-ciacco-home-generation",
-    "managementGuestExtensions": { "homeProgress": 2 },
+    "managementGuestExtensions": { "homeProgress": 2, "streamWarmup": 1 },
     "syntheticTokens": {
       "first": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "next": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -22,13 +22,13 @@
     "managementGuestHealth": {
       "status": "ok",
       "authenticated": false,
-      "extensions": { "homeProgress": 2 },
+      "extensions": { "homeProgress": 2, "streamWarmup": 1 },
       "homeGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "sameGuestNewEpochHealth": {
       "status": "ok",
       "authenticated": false,
-      "extensions": { "homeProgress": 2 },
+      "extensions": { "homeProgress": 2, "streamWarmup": 1 },
       "homeGeneration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     },
     "invalidHealth": [
@@ -37,6 +37,77 @@
       { "status": "ok", "authenticated": false, "extensions": { "homeProgress": "2" } },
       { "status": "ok", "authenticated": false, "extensions": { "homeProgress": 1 }, "homeGeneration": "short" },
       { "status": "ok", "authenticated": true, "extensions": { "homeProgress": 2 }, "homeGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    ]
+  },
+  "streamWarmup": {
+    "method": "POST",
+    "path": "/v1/streams/warmup",
+    "managementExtensions": { "streamWarmup": 1 },
+    "maxWarmedBytes": 262144,
+    "cases": [
+      {
+        "name": "warm-prefix",
+        "request": { "remoteId": "warm-target", "quality": "high" },
+        "status": 200,
+        "headers": { "content-type": "application/json" },
+        "body": { "ok": true, "warmedBytes": 262144 }
+      },
+      {
+        "name": "disk-complete",
+        "request": { "remoteId": "local", "quality": "low" },
+        "status": 200,
+        "headers": { "content-type": "application/json" },
+        "body": { "ok": true, "warmedBytes": 0 }
+      },
+      {
+        "name": "unauthorized",
+        "request": { "remoteId": "warm-target" },
+        "status": 401,
+        "headers": { "content-type": "application/json" },
+        "body": { "error": "Invalid or missing bearer token", "code": "authRequired" }
+      },
+      {
+        "name": "restricted",
+        "request": { "remoteId": "warm-target" },
+        "status": 403,
+        "headers": { "content-type": "application/json" },
+        "body": { "error": "The audio-matching credential permits health, search, stream resolution and audio only", "code": "forbidden" }
+      },
+      {
+        "name": "invalid-id",
+        "request": { "remoteId": "invalid/path" },
+        "status": 400,
+        "headers": { "content-type": "application/json" },
+        "body": { "error": "Invalid remoteId", "code": "invalidRequest" }
+      },
+      {
+        "name": "zero-size",
+        "request": { "remoteId": "zero-stream" },
+        "status": 502,
+        "headers": { "content-type": "application/json" },
+        "body": { "error": "YouTube Music is temporarily unavailable", "code": "upstreamUnavailable" }
+      },
+      {
+        "name": "saturated",
+        "request": { "remoteId": "warm-new" },
+        "status": 503,
+        "headers": { "content-type": "application/json", "retry-after": "1" },
+        "body": { "error": "Audio proxy is busy; retry shortly", "code": "upstreamUnavailable", "retryAfterMs": 1000 }
+      },
+      {
+        "name": "rate-limited",
+        "request": { "remoteId": "rate-limited" },
+        "status": 429,
+        "headers": { "content-type": "application/json", "retry-after": "30" },
+        "body": { "error": "YouTube Music rate limit exceeded", "code": "rateLimited", "retryAfterMs": 30000 }
+      },
+      {
+        "name": "stale-stream",
+        "request": { "remoteId": "stale-stream" },
+        "status": 410,
+        "headers": { "content-type": "application/json" },
+        "body": { "error": "The stream is stale; resolve it again", "code": "staleStream" }
+      }
     ]
   },
   "errorResponses": [

@@ -55,6 +55,13 @@ Consulta [el informe A/B y sus límites](docs/verification-ola2.md), los
   arquitectura, dependencias y límites de despliegue seguro.
 - [Integración con Ciacco](docs/ciacco-integration.md): Home v2 y API nativa
   de previsualización de importación de playlists.
+### Ola 5: integración y medición de la precarga
+
+El [informe Release reproducible](docs/verification-ola5.md) separa caché
+persistente, RAM, primera respuesta Range y coste total de warmup. Los
+fixtures usan metadata y bytes sintéticos en loopback. En el host, solo el
+worker de precarga autorizado negocia `streamWarmup:1`; reproducir o alinear
+letras conserva el camino existente.
 ## Uso rápido
 
 La release publica tres archivos: `ciacco-ytm-bridge.exe`, `yt-dlp.exe` y un ZIP de manifiesto (en 0.5.6, `ytm-bridge-0.5.6.zip`). El ZIP solo contiene el manifiesto y se puede instalar desde Plugins → Avanzado en un Ciacco compatible; el ejecutable y `yt-dlp.exe` los descarga y verifica Ciacco como servicio gestionado. Para probar a mano, descarga los ejecutables en una misma carpeta (por ejemplo `dist\`):
@@ -126,7 +133,7 @@ En el escritorio, `Fuentes → Instaladas` muestra el estado real (`Conectada`, 
 
 Todos requieren `Authorization: Bearer <token>` salvo el probe mínimo `/v1/health` y las portadas servidas en loopback.
 
-- `GET /v1/health` - el Bearer de gestión añade `authenticated`, `authMethod`, `ytDlp` y, solo si se habilita Home progresivo en invitado estable, `extensions: {"homeProgress":1}`. Si el gestor opta por `X-Ciacco-Home-Protocol: 2`, recibe `extensions: {"homeProgress":2}` y `homeGeneration` (identificador opaco de 64 hexadecimales minúsculos, efímero por proceso/generación). Health lleva `Cache-Control: no-store`; el probe público/restringido no expone estos detalles ni el identificador.
+- `GET /v1/health` - el Bearer de gestión añade `authenticated`, `authMethod`, `ytDlp` y `extensions.streamWarmup:1` cuando está operativo el endpoint de precarga. Esa extensión es independiente de Home y de si hay cuenta; una saturación temporal no la desactiva. Solo si se habilita Home progresivo en invitado estable se añade `extensions.homeProgress:1`. Si el gestor opta por `X-Ciacco-Home-Protocol: 2`, se añade `extensions.homeProgress:2` y `homeGeneration` (identificador opaco de 64 hexadecimales minúsculos, efímero por proceso/generación). Health lleva `Cache-Control: no-store`; el probe público/restringido no expone estos detalles ni el identificador.
 - `GET /v1/auth/status`, `POST /v1/auth/device` y `POST /v1/auth/logout` — sesión OAuth device y logout; `auth/status` expone `authenticated` y `libraryImportAvailable`
 - `GET /v1/home` — estantes nativos de YouTube Music (`FEmusic_home`) con respaldo de radio/descubrimiento; cada estante declara `library: true|false` para separar biblioteca guardada de descubrimiento
 - **Extensión optativa v1/v2:** `GET /v1/home/progress` solo con `YTM_HOME_PROGRESS=1`, sesión invitada estable y Bearer de gestión. Negociar la versión en health antes de llamar; ausente/desconocida, usar `GET /v1/home`. La extensión está desactivada por defecto. En v2 se envía `X-Ciacco-Home-Generation` con el identificador exacto de health tanto a progress como al fallback condicional `GET /v1/home`; ambos deben devolver el mismo header. Un identificador inválido, obsoleto o de otro proceso se rechaza con 409 antes de consultar el catálogo. El identificador no es un Bearer y no se persiste ni registra. Un único GET devuelve `application/x-ndjson`, con una línea opcional `{"phase":"preview","feed":{"shelves":[...]}}` y una línea final `{"phase":"complete","feed":{"shelves":[...]}}`. Caché o fallback pueden devolver solo la línea final.

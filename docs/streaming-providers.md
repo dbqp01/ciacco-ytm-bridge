@@ -60,8 +60,11 @@ El resolvedor devuelve al consumidor secundario su propio Bearer restringido
 y una URL de audio dentro del alcance; nunca la credencial de gestión.
 Solo la credencial de gestión obtiene `authenticated`, `authMethod` y `ytDlp`
 en health. Con `YTM_HOME_PROGRESS=1` y una sesión invitada estable, health de
-gestión anuncia `extensions: {"homeProgress":1}`. En caso contrario (incluido
-inicio de sesión pendiente) omite `extensions`. El probe público y el consumidor
+gestión añade `extensions.homeProgress:1`. En caso contrario (incluido
+inicio de sesión pendiente) omite esa capacidad de Home. Por separado, anuncia
+`extensions.streamWarmup:1` si la precarga está operativa, con o sin sesión y
+sin depender de la opción Home. Una capacidad saturada temporalmente permanece
+anunciada; una precarga no disponible de forma permanente no. El probe público y el consumidor
 restringido nunca reciben ese descriptor ni detalles de cuenta/backend.
 Con el header de negociación `X-Ciacco-Home-Protocol: 2`, gestión en invitado
 estable recibe versión 2 y `homeGeneration`: identificador aleatorio opaco de
@@ -110,7 +113,12 @@ disponibilidad ni altera el permiso de acceso del proveedor.
 
 #### Calentamiento explícito de una pista
 
-POST `/v1/streams/warmup`, solo con Bearer de gestión, acepta
+El cliente negocia la versión entera `extensions.streamWarmup:1` en health de
+gestión antes de llamar. Ausente o versión distinta significa que no debe
+solicitar precarga; no se cambia el contrato de `streams/resolve`. El host
+mantiene los permisos de exploración y audio, la credencial y el origen del
+proveedor; el anuncio nunca habilita acceso por sí solo. POST
+`/v1/streams/warmup`, solo con Bearer de gestión, acepta
 `{"remoteId":"ID","quality":"high"}` (`quality` es opcional y usa la misma
 selección de archivo local que resolve). Devuelve HTTP 200
 `{"ok":true,"warmedBytes":262144}` cuando dispone de los primeros bytes
@@ -130,8 +138,11 @@ errores de URL vencida y rate limit conservan su código tipado.
 
 El endpoint no es accesible al consumidor secundario de coincidencia de audio.
 No se precarga por reproducción, radio, búsqueda o navegación de forma
-autónoma; la integración del transporte del host que solicite y cancele este
-calentamiento queda pendiente.
+autónoma desde el bridge. La llamada del host es opcional, cancelable y no
+reintenta ni sondea una saturación/429. Los ejemplos wire neutros compartidos
+están en [`fixtures/bridge-v1-contract.json`](../fixtures/bridge-v1-contract.json),
+incluyendo hit en disco (0), prefijo validado, errores de credencial, parámetro,
+capacidad y flujo vencido.
 
 El proxy conserva hasta 8 instancias de pista; solo las inactivas se
 pueden expulsar. Cada pista admite 4 peticiones de rango simultáneas.

@@ -314,3 +314,49 @@ local↔streaming con fixtures, integrar la decisión/confirmación de playlist
 con los APIs de biblioteca/FFI/UI fuera del alcance actual, ampliar evidencia
 ISRC explícita y probar ejecución física en Android/TV y Unix. No se afirma
 una mejora real de latencia de Internet ni se probaron sesiones personales.
+
+### Ola 5: descubrimiento explícito de warmup v1
+
+Health de gestión anuncia `extensions.streamWarmup:1` si la operación está
+disponible, con independencia de Home progresivo y de la cuenta. La ausencia
+o versión desconocida significa que el consumidor no intenta precargar. No se
+devuelve al probe público ni al consumidor restringido, y el endpoint permanece
+protegido por los permisos existentes de gestión. El valor de versión no se
+retira por un slot temporalmente ocupado: el endpoint dará el 503 tipado con
+espera sin hacer polling. Se mantienen POST `/v1/streams/warmup`, respuesta
+`{ok:true,warmedBytes:0..262144}`, espera máxima de seis segundos y semántica
+cancelable, sin una descarga de pista ni trabajo separado. El fixture neutral
+compartido fija ejemplos de negociación y respuestas para consumidores de ambas
+implementaciones; no acredita llamadas a proveedores ni reproducción real.
+
+### Ola 5: integración del worker de precarga e importador
+
+El host MIT usa `PluginManager::warmup_uri` con una operación simultánea,
+callback de vigencia, permiso Stream/Health, InternetLease y época de fuente.
+El probe ocupa hasta 1 s y el POST hasta 5 s, sin iniciar servicios ni esperar
+una cola. El resultado está acotado a 256 KiB. Un 429 especulativo aplica una
+espera propia, no cambia el cooldown de reproducción foreground.
+
+Con autorización expresa para la excepción, solo `Player::run_plugin_prefetch`
+en `crates/ciacco-core/src/player/mod.rs` llama a esa API desde el worker ya
+existente. El callback compara secuencia, lease y época; se comprueba la
+biblioteca local antes de la precarga y de cualquier fallback clásico. Cuando la precarga termina, no
+se repiten resolve + Range: la implementación histórica no almacena el cuerpo
+leído en el host. Para legacy/404 no soportado se conserva el camino clásico;
+429, 503, timeout o cancelación abortan únicamente la especulación. Resolver
+playback/lyrics permanece separado. Si una copia local aparece durante el POST,
+el trabajo ya iniciado puede completar su presupuesto acotado; nunca cambia
+la selección de reproducción local. Los tests sintéticos ejercen el worker.
+
+El importador limita rutas y URI originales antes de normalizarlas; M3U no
+abre ubicaciones ni inventa paths. El matcher conserva evidencia Unicode,
+créditos explícitos feat./ft., versiones y duración relativa. Reutiliza
+consultas exitosas idénticas solo dentro de la misma previsualización, sin
+fusionar repeticiones ni ocultar versiones. Los resultados son DTO
+serializables camelCase (solo Serialize), con posición, procedencia, score y
+razones para futura UI/FFI. Sigue siendo previsualización sin escritura
+implícita ni identidad exacta de metadatos sin ISRC autorizado.
+
+El [banco Release de Ola 5](verification-ola5.md) y sus datos muestran la
+latencia local de una caché real de disco tras reinicio y del warmup HTTP
+sintético. No miden latencia de YouTube ni audio audible.
