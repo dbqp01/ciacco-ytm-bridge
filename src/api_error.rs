@@ -6,13 +6,12 @@
 
 use std::fmt;
 
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
 
 /// Stable wire codes. These are not Rust `Debug` names on the wire.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ApiErrorCode {
     AuthRequired,
@@ -24,6 +23,17 @@ pub(crate) enum ApiErrorCode {
     InvalidRequest,
     NotFound,
 }
+
+/// A forbidden account request and a forbidden signed URL have distinct meanings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpstreamContext {
+    Guest,
+    Account,
+    SignedStream,
+}
+
+const DEFAULT_RETRY_AFTER_MS: u64 = 30_000;
+const MAX_UPSTREAM_RETRY_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
 impl ApiErrorCode {
     pub(crate) const fn as_str(self) -> &'static str {
@@ -49,7 +59,6 @@ pub(crate) struct ApiError {
     pub(crate) retry_after_ms: Option<u64>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl ApiError {
     fn fixed(code: ApiErrorCode, status: StatusCode, message: &'static str) -> Self {
         Self {
@@ -79,33 +88,91 @@ impl ApiError {
     }
 
     /// YouTube Music failed without exposing its raw error or URL.
-    pub(crate) fn bad_gateway(message: impl std::fmt::Display) -> Self {
-        let text = message.to_string();
-        // Signed media URLs must not escape through an error response.
-        let message = if let Some(start) = text.find("http://").or_else(|| text.find("https://")) {
-            format!("{}[URL redigida]", text[..start].trim_end())
-        } else {
-            text
-        };
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            code: ApiErrorCode::UpstreamUnavailable,
-            message,
-            retry_after_ms: None,
-        }
+    pub(crate) fn bad_gateway(_message: impl std::fmt::Display) -> Self {
+        Self::upstream_unavailable()
     }
 
     pub(crate) fn upstream_unavailable() -> Self {
-        Self::bad_gateway("YouTube Music is temporarily unavailable")
+        Self::fixed(
+            ApiErrorCode::UpstreamUnavailable,
+            StatusCode::BAD_GATEWAY,
+            "YouTube Music is temporarily unavailable",
+        )
     }
 
-    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            code: ApiErrorCode::AuthRequired,
-            message: message.into(),
-            retry_after_ms: None,
+    pub(crate) fn from_upstream_status(
+        status: StatusCode,
+        headers: &HeaderMap,
+        context: UpstreamContext,
+    ) -> Self {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_ms = headers
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|seconds| {
+                    seconds
+                        .saturating_mul(1000)
+                        .min(MAX_UPSTREAM_RETRY_AFTER_MS)
+                })
+                .unwrap_or(DEFAULT_RETRY_AFTER_MS);
+            return Self::rate_limited(retry_ms);
         }
+        match (context, status) {
+            (UpstreamContext::Account, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                Self::auth_unavailable()
+            }
+            (
+                UpstreamContext::SignedStream,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE,
+            ) => Self::stale_stream(),
+            _ => Self::upstream_unavailable(),
+        }
+    }
+
+    pub(crate) fn from_rustypipe(error: rustypipe::error::Error, context: UpstreamContext) -> Self {
+        use rustypipe::error::{Error, ExtractionError, UnavailabilityReason};
+        match error {
+            Error::HttpStatus(code, _) => StatusCode::from_u16(code)
+                .map(|status| Self::from_upstream_status(status, &HeaderMap::new(), context))
+                .unwrap_or_else(|_| Self::upstream_unavailable()),
+            Error::Auth(_) => Self::auth_unavailable(),
+            Error::Extraction(ExtractionError::Unavailable {
+                reason: UnavailabilityReason::TryAgain,
+                ..
+            }) => Self::rate_limited(DEFAULT_RETRY_AFTER_MS),
+            Error::Extraction(ExtractionError::NotFound { .. }) => {
+                Self::not_found("Content not found")
+            }
+            _ => Self::upstream_unavailable(),
+        }
+    }
+
+    /// Retain actionable errors across fallbacks without exposing provider text.
+    pub(crate) fn prefer_specific(self, other: Self) -> Self {
+        let priority = |code| match code {
+            ApiErrorCode::RateLimited => 3,
+            ApiErrorCode::StaleStream | ApiErrorCode::AuthUnavailable => 2,
+            ApiErrorCode::UpstreamUnavailable => 0,
+            _ => 1,
+        };
+        if priority(other.code) > priority(self.code)
+            || (self.code == ApiErrorCode::RateLimited
+                && other.retry_after_ms > self.retry_after_ms)
+        {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// The caller is authorized locally, but importing account data requires web cookies.
+    pub(crate) fn web_account_required() -> Self {
+        Self::fixed(
+            ApiErrorCode::AuthRequired,
+            StatusCode::UNAUTHORIZED,
+            "YouTube Music web account required",
+        )
     }
 
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
@@ -163,18 +230,22 @@ impl ApiError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn status(&self) -> StatusCode {
         self.status
     }
 
+    #[cfg(test)]
     pub(crate) const fn code(&self) -> ApiErrorCode {
         self.code
     }
 
+    #[cfg(test)]
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
 
+    #[cfg(test)]
     pub(crate) const fn retry_after_ms(&self) -> Option<u64> {
         self.retry_after_ms
     }
@@ -331,6 +402,9 @@ mod tests {
             ApiError::upstream_unavailable(),
             ApiError::rate_limited(1000),
             ApiError::stale_stream(),
+            ApiError::bad_gateway(
+                "Bearer actual-secret https://googlevideo.com/?token=actual-secret",
+            ),
         ] {
             let (_, _, body) = parts(error.clone()).await;
             let serialized = body.to_string();
@@ -339,5 +413,83 @@ mod tests {
             assert!(!serialized.contains("googlevideo"));
             assert_eq!(error.to_string(), error.message());
         }
+    }
+
+    #[tokio::test]
+    async fn upstream_status_distinguishes_account_guest_and_signed_media() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
+        for context in [
+            UpstreamContext::Guest,
+            UpstreamContext::Account,
+            UpstreamContext::SignedStream,
+        ] {
+            let (status, headers, body) = parts(ApiError::from_upstream_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                context,
+            ))
+            .await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(headers[header::RETRY_AFTER], "7");
+            assert_eq!(body["retryAfterMs"], 7000);
+            assert_eq!(body["code"], "rateLimited");
+        }
+        for (context, expected) in [
+            (UpstreamContext::Guest, ApiErrorCode::UpstreamUnavailable),
+            (UpstreamContext::Account, ApiErrorCode::AuthUnavailable),
+            (UpstreamContext::SignedStream, ApiErrorCode::StaleStream),
+        ] {
+            assert_eq!(
+                ApiError::from_upstream_status(StatusCode::FORBIDDEN, &HeaderMap::new(), context)
+                    .code,
+                expected
+            );
+        }
+        assert_eq!(
+            ApiError::from_upstream_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+                UpstreamContext::Guest
+            )
+            .retry_after_ms,
+            Some(DEFAULT_RETRY_AFTER_MS)
+        );
+    }
+
+    #[test]
+    fn rustypipe_typed_errors_preserve_action_and_discard_provider_text() {
+        use rustypipe::error::{AuthError, Error, ExtractionError, UnavailabilityReason};
+        let error = ApiError::from_rustypipe(
+            Error::HttpStatus(429, "secret-token".into()),
+            UpstreamContext::Guest,
+        );
+        assert_eq!(error.code, ApiErrorCode::RateLimited);
+        assert_eq!(error.retry_after_ms, Some(DEFAULT_RETRY_AFTER_MS));
+        let expired = ApiError::from_rustypipe(
+            Error::Auth(AuthError::Refresh("secret-token".into())),
+            UpstreamContext::Account,
+        );
+        assert_eq!(expired.code, ApiErrorCode::AuthUnavailable);
+        assert!(!expired.message.contains("secret-token"));
+        let retry = ApiError::from_rustypipe(
+            Error::Extraction(ExtractionError::Unavailable {
+                reason: UnavailabilityReason::TryAgain,
+                msg: "secret-token".into(),
+            }),
+            UpstreamContext::Guest,
+        );
+        assert_eq!(retry.code, ApiErrorCode::RateLimited);
+        assert!(!retry.message.contains("secret-token"));
+        assert_eq!(
+            ApiError::upstream_unavailable().prefer_specific(error.clone()),
+            error
+        );
+        assert_eq!(
+            retry
+                .prefer_specific(ApiError::rate_limited(60_000))
+                .retry_after_ms,
+            Some(60_000)
+        );
     }
 }

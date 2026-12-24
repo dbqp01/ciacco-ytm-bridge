@@ -45,6 +45,35 @@ sesión revoca o retira las credenciales auxiliares asociadas, según su contrat
 deben cambiarse como ejercicio de branding. El texto visible sí puede presentarse
 como **Streaming — YouTube Music**, preservando la atribución de la fuente.
 
+#### Alcance actual de coincidencia de audio
+
+La credencial secundaria tiene exclusivamente este alcance:
+
+- GET /v1/health (estado mínimo; el probe sin credencial recibe el mismo informe).
+- GET /v1/search (con sus parámetros de consulta).
+- POST /v1/streams/resolve.
+- GET /v1/audio/{id}, con ID ASCII alfanumérico, guion o subrayado (1–128 caracteres).
+
+No hereda permisos sobre letras, home (incluido progress), biblioteca,
+cuentas, portadas, media cacheada, ni otros métodos o rutas (HEAD incluido).
+El resolvedor devuelve al consumidor secundario su propio Bearer restringido
+y una URL de audio dentro del alcance; nunca la credencial de gestión.
+Solo la credencial de gestión obtiene `authenticated` y `authMethod` en health.
+
+Los errores HTTP conservan `error` para clientes v1 y añaden `code`
+camelCase, `retryable` y, cuando corresponde, `retryAfterMs`. Los códigos
+incluyen `authRequired` (401: Bearer local ausente/inválido o cuenta web requerida, con mensajes fijos distintos), `authUnavailable` (503: sesión upstream no utilizable), `rateLimited` (429),
+`staleStream` (410) y `upstreamUnavailable`. No transportar mensajes crudos,
+tokens ni URLs firmadas de upstream. Un Retry-After de segundos válido
+se convierte a milisegundos con límite de 24 h; si falta, no es válido o
+es una fecha HTTP, se utiliza 30 s.
+
+POST /v1/streams/resolve acepta `forceRefresh: true` opcional para solicitar
+una resolución fresca del ID exacto; el contenido completo ya cacheado por
+una solicitud de gestión no necesita resolver URL. El proxy limita
+reintentos y no multiplica solicitudes ante 429. Refrescar no garantiza
+disponibilidad ni altera el permiso de acceso del proveedor.
+
 ### 2. Módulos comunes, sin un binario universal
 
 Reutilizar `ciacco-provider-kit` y el bridge externo para:
@@ -113,3 +142,42 @@ Prioridades técnicas:
 No se debe presentar como durabilidad la evasión de controles de una plataforma.
 La supervivencia práctica consiste en admitir indisponibilidad, conservar los datos
 locales y poder sustituir un motor sin perder biblioteca, sesiones ni identidades.
+
+## Portabilidad y distribución
+
+El proceso externo acepta bind literal `127.0.0.1` o `[::1]` (puerto 0
+permitido). No abre un servicio HTTP directamente en LAN o wildcard:
+las credenciales requieren transporte privado. Un despliegue remoto
+necesita túnel/proxy autenticado con TLS y ACL explícita, incluidas las
+rutas de diagnóstico públicas en loopback.
+
+`yt-dlp` es opcional: detecta un binario vecino con el sufijo nativo del
+sistema; `YTM_BRIDGE_ALLOW_YT_DLP_PATH=1` autoriza la búsqueda en PATH y
+`YTM_BRIDGE_DISABLE_YT_DLP=1` desactiva ambos caminos. La detección
+de rustypipe-botguard (incluido PATH) conserva su comportamiento previo.
+Ctrl+C y SIGTERM en Unix cierran el servidor con drenaje acotado.
+
+El manifiesto 0.5.6 contiene artefactos publicados de Windows; no se
+han sustituido esas URLs/hashes ni se anuncian builds inéditos. Linux
+y macOS requieren builds y empaquetado probados. Android y Android TV
+requieren bins compatibles con ABI, ejecución bajo las restricciones
+del sistema y directorios privados escribibles mediante
+`CIACCO_PLUGIN_DATA_DIR` y `CIACCO_PLUGIN_TOKEN_DIR` (o los overrides
+`YTM_BRIDGE_CACHE_DIR` y `YTM_BRIDGE_TOKEN_DIR`).
+
+La compilación Android activa `bindgen` únicamente en `rquickjs-sys 0.9.0`
+(puesto que esa versión no incluye bindings Android pregenerados). Se requiere
+un NDK, el target Rust correspondiente y LLVM/libclang en el equipo de build.
+Configura `LIBCLANG_PATH`, el sysroot del NDK y, si clang no detecta sus headers
+integrados, su directorio de recursos mediante `BINDGEN_EXTRA_CLANG_ARGS`.
+Los builds de escritorio no activan esa dependencia de compilación. El
+lockfile incluye su resolución, sin actualizar las versiones preexistentes.
+
+Para verificar el código sin empaquetarlo se usa `cargo check --locked --target
+<aarch64-linux-android | x86_64-linux-android>` (ejecutar por separado para cada
+triple). En compilación cruzada, `CC_<triple>` y `AR_<triple>` (guiones
+reemplazados por guiones bajos) deben apuntar a clang y llvm-ar del NDK;
+`CFLAGS_<triple>` selecciona el target/API y sysroot. Si se usa otro LLVM
+para Bindgen, el `-resource-dir` debe corresponder al LLVM de `libclang`.
+Un check exitoso no verifica enlazado, empaquetado ni ejecución en un teléfono
+u Android TV.

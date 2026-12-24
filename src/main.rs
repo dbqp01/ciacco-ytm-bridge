@@ -8,7 +8,7 @@ mod home_progress;
 mod pagination;
 mod public_cache;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -41,7 +41,7 @@ use tokio_util::io::ReaderStream;
 
 use home_budget::HomeEnrichmentBudget;
 use home_progress::{DeferredHomeTracks, PreparedHome};
-use public_cache::PublicResponses;
+use public_cache::{Flights, PublicResponses};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PLUGIN_ID: &str = "yt-music";
@@ -66,9 +66,11 @@ const PAGE_CACHE_CAP: usize = 256;
 const PAGE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const SEARCH_CACHE_CAP: usize = 256;
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const SEARCH_FALLBACK_TTL: Duration = Duration::from_secs(10);
 const HOME_CACHE_TTL: Duration = Duration::from_secs(90);
 const ARTWORK_URL_CAP: usize = 1024;
 const ARTWORK_MEMORY_CAP: usize = 128;
+const ARTWORK_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const ARTWORK_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const ARTWORK_MAX_BYTES: usize = 8 * 1024 * 1024;
 const ARTWORK_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
@@ -98,8 +100,9 @@ const VISIONOS_PLAYER_TIMEOUT: Duration = Duration::from_secs(8);
 const TRACK_DETAILS_TIMEOUT: Duration = Duration::from_secs(6);
 const TRACK_DETAILS_CACHE_CAP: usize = 512;
 const TRACK_DETAILS_TTL: Duration = Duration::from_secs(30 * 60);
-const TRACK_DETAILS_NEGATIVE_TTL: Duration = Duration::from_secs(5 * 60);
+const TRACK_DETAILS_NEGATIVE_TTL: Duration = Duration::from_secs(30);
 const TRACK_DETAILS_CONCURRENCY: usize = 6;
+const SEARCH_BACKGROUND_CAP: usize = 4;
 const SEARCH_ENRICH_BUDGET: Duration = Duration::from_millis(180);
 const LIBRARY_SHELF_LIMIT: usize = 100;
 const LIBRARY_SHELF_BUDGET: Duration = Duration::from_millis(1200);
@@ -129,14 +132,17 @@ struct AppState {
     public_artist_tracks: PublicResponses<CachedArtistTracks>,
     public_lyrics: PublicResponses<Value>,
     search_cache: Mutex<HashMap<String, CachedSearch>>,
-    home_cache: Mutex<Option<CachedHome>>,
+    home_cache: Mutex<Option<(u64, CachedHome)>>,
     home_progress_enabled: bool,
     home_progress_cache: Mutex<Option<(u64, CachedHome)>>,
     artwork_urls: Mutex<HashMap<String, String>>,
     artwork_memory: Mutex<HashMap<String, CachedArtwork>>,
-    artwork_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    artwork_locks: Flights,
     visitor: AsyncMutex<Option<CachedVisitor>>,
     track_details_cache: Mutex<HashMap<String, CachedTrackDetails>>,
+    track_details_flights: Flights,
+    track_details_slots: tokio::sync::Semaphore,
+    search_background_slots: Arc<tokio::sync::Semaphore>,
 }
 
 struct AuthRuntime {
@@ -245,11 +251,14 @@ struct CachedVisitor {
 struct CachedTrackDetails {
     track: Option<TrackItem>,
     at: Instant,
+    last_used: Instant,
 }
 
 struct CachedSearch {
     result: PluginSearchResult,
     at: Instant,
+    last_used: Instant,
+    ttl: Duration,
 }
 
 struct CachedHome {
@@ -262,6 +271,7 @@ struct CachedArtwork {
     bytes: Bytes,
     mime: String,
     at: Instant,
+    last_used: Instant,
 }
 
 struct CachedAudioTrack {
@@ -366,8 +376,6 @@ struct RangeStreamCursor {
     pos: u64,
     end: u64,
     done: bool,
-    logged: bool,
-    request_started: Instant,
 }
 
 #[derive(Clone)]
@@ -386,19 +394,44 @@ struct PageChain {
     updated: Instant,
     // Response cache link: a sequence counter, not a copy of any cursor.
     revision: u64,
+    // A repeated upstream continuation is not proof of complete coverage.
+    incomplete_at: Option<u32>,
+    auth_generation: Option<u64>,
 }
 
 impl PageChain {
-    fn new(cursors: Vec<Option<PageCursor>>) -> Self {
+    fn new(
+        cursors: Vec<Option<PageCursor>>,
+        incomplete_at: Option<u32>,
+        auth_generation: Option<u64>,
+    ) -> Self {
         Self {
             cursors,
             updated: Instant::now(),
             revision: PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed),
+            incomplete_at,
+            auth_generation,
         }
     }
 }
 
 type ApiError = api_error::ApiError;
+
+fn upstream_context(authenticated: bool) -> api_error::UpstreamContext {
+    if authenticated {
+        api_error::UpstreamContext::Account
+    } else {
+        api_error::UpstreamContext::Guest
+    }
+}
+
+fn guest_error(error: rustypipe::error::Error) -> ApiError {
+    ApiError::from_rustypipe(error, upstream_context(false))
+}
+
+fn account_error(error: rustypipe::error::Error) -> ApiError {
+    ApiError::from_rustypipe(error, upstream_context(true))
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -593,6 +626,8 @@ struct ResolveRequest {
     remote_id: String,
     #[serde(default)]
     quality: Option<String>,
+    #[serde(default)]
+    force_refresh: bool,
 }
 
 fn now_unix() -> u64 {
@@ -621,8 +656,20 @@ fn revoke_compatibility_access(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-const COMPATIBILITY_DISABLED: &str =
-    "Cannot start: audio-matching compatibility requires an IPv4 loopback YTM_BRIDGE_BIND";
+const LOOPBACK_BIND_REQUIRED: &str =
+    "YTM_BRIDGE_BIND must use 127.0.0.1 or [::1]. Direct cleartext LAN access is disabled.";
+
+fn parse_bind_address(value: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = value
+        .parse()
+        .map_err(|_| "Invalid YTM_BRIDGE_BIND socket address".to_string())?;
+    if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
+        && addr.ip() != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    {
+        return Err(LOOPBACK_BIND_REQUIRED.into());
+    }
+    Ok(addr)
+}
 
 fn bearer_authorized(expected: &str, headers: &HeaderMap) -> bool {
     let raw = headers
@@ -645,14 +692,15 @@ async fn restrict_consumer(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if consumer_authorized(&state, request.headers())
+    if !bearer_authorized(&state.bearer_token, request.headers())
+        && consumer_authorized(&state, request.headers())
         && !caller_auth::authorize(
             caller_auth::AccessScope::MatchAudio,
             caller_auth::capability_for(request.method(), request.uri().path()),
         )
     {
         return ApiError::forbidden(
-            "The audio-matching credential permits health, search, stream resolution and lyrics only",
+            "The audio-matching credential permits health, search, stream resolution and audio only",
         )
         .into_response();
     }
@@ -663,8 +711,29 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     if bearer_authorized(&state.bearer_token, headers) || consumer_authorized(state, headers) {
         Ok(())
     } else {
-        Err(ApiError::unauthorized("Invalid or missing bearer token"))
+        Err(ApiError::auth_required())
     }
+}
+
+/// Authenticate once and select the same scope and credential for the response.
+fn resolve_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(caller_auth::AccessScope, String), ApiError> {
+    if bearer_authorized(&state.bearer_token, headers) {
+        return Ok((caller_auth::AccessScope::Manage, state.bearer_token.clone()));
+    }
+    let consumer = state
+        .consumer_token
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(token) = consumer
+        .as_ref()
+        .filter(|token| bearer_authorized(token, headers))
+    {
+        return Ok((caller_auth::AccessScope::MatchAudio, token.clone()));
+    }
+    Err(ApiError::auth_required())
 }
 
 fn best_thumb(thumbs: &[Thumbnail]) -> Option<String> {
@@ -1270,7 +1339,7 @@ fn track_item_needs_details(track: &TrackItem) -> bool {
 
 fn track_details_cache_get(state: &AppState, id: &str) -> Option<Option<TrackItem>> {
     let mut cache = state.track_details_cache.lock().unwrap();
-    let entry = cache.get(id)?;
+    let entry = cache.get_mut(id)?;
     let ttl = if entry.track.is_some() {
         TRACK_DETAILS_TTL
     } else {
@@ -1280,6 +1349,7 @@ fn track_details_cache_get(state: &AppState, id: &str) -> Option<Option<TrackIte
         cache.remove(id);
         return None;
     }
+    entry.last_used = Instant::now();
     Some(entry.track.clone())
 }
 
@@ -1297,28 +1367,39 @@ fn track_details_cache_put(state: &AppState, id: &str, track: Option<TrackItem>)
     if cache.len() >= TRACK_DETAILS_CACHE_CAP && !cache.contains_key(id) {
         if let Some(victim) = cache
             .iter()
-            .min_by_key(|(_, entry)| entry.at)
+            .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| key.clone())
         {
             cache.remove(&victim);
         }
     }
-    cache.insert(id.to_string(), CachedTrackDetails { track, at: now });
+    cache.insert(
+        id.to_string(),
+        CachedTrackDetails {
+            track,
+            at: now,
+            last_used: now,
+        },
+    );
 }
 
 async fn fetch_track_details_cached(state: &AppState, id: &str) -> Option<TrackItem> {
     if let Some(cached) = track_details_cache_get(state, id) {
         return cached;
     }
+    let _flight = state.track_details_flights.lock(id).await;
+    if let Some(cached) = track_details_cache_get(state, id) {
+        return cached;
+    }
+    let _slot = state.track_details_slots.acquire().await.ok()?;
     // This in-memory cache is shared by public discovery and account-mode Home.
-    let fetched = tokio::time::timeout(
+    let result = tokio::time::timeout(
         TRACK_DETAILS_TIMEOUT,
         state.rp.query().unauthenticated().music_details(id),
     )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .map(|details| details.track);
+    .await;
+    // A timeout is transient, not a negative catalog result.
+    let fetched = result.ok()?.ok().map(|details| details.track);
     track_details_cache_put(state, id, fetched.clone());
     fetched
 }
@@ -1358,11 +1439,11 @@ async fn enrich_track_items(
         async move {
             let resolved = if track_item_needs_details(&item) {
                 match fetch_track_details_cached(&state, &item.id).await {
-                    Some(details) => merge_track_details(details, item.clone()),
-                    None => item.clone(),
+                    Some(details) => merge_track_details(details, item),
+                    None => item,
                 }
             } else {
-                item.clone()
+                item
             };
             (index, map_track(&state, &resolved, &fallback_album))
         }
@@ -1391,6 +1472,7 @@ async fn enrich_track_items_budgeted(
     fallback_album: &str,
     cache_update: Option<(String, Option<u32>)>,
 ) -> Vec<PluginTrack> {
+    let items = pagination::dedup_exact_tracks(items);
     let fallback_rows = fallback_track_rows(state, &items, fallback_album);
     if items.is_empty() {
         return fallback_rows;
@@ -1404,11 +1486,20 @@ async fn enrich_track_items_budgeted(
                 .collect(),
             next_page: *next_page,
         };
-        search_cache_put(state, cache_key.clone(), &fallback_result);
+        search_cache_put_with_ttl(
+            state,
+            cache_key.clone(),
+            &fallback_result,
+            SEARCH_FALLBACK_TTL,
+        );
     }
+    let Ok(background_slot) = Arc::clone(&state.search_background_slots).try_acquire_owned() else {
+        return fallback_rows;
+    };
     let background_state = Arc::clone(state);
     let background_album = fallback_album.to_string();
     let mut task = tokio::spawn(async move {
+        let _slot = background_slot;
         let rows = enrich_track_items(&background_state, items, &background_album).await;
         if let Some((cache_key, next_page)) = cache_update {
             let result = PluginSearchResult {
@@ -1422,12 +1513,7 @@ async fn enrich_track_items_budgeted(
     match tokio::time::timeout(SEARCH_ENRICH_BUDGET, &mut task).await {
         Ok(Ok(rows)) => rows,
         Ok(Err(_)) => fallback_rows,
-        Err(_) => {
-            tokio::spawn(async move {
-                let _ = task.await;
-            });
-            fallback_rows
-        }
+        Err(_) => fallback_rows, // The bounded task completes the cached response.
     }
 }
 
@@ -1497,10 +1583,6 @@ fn public_host_port(bind_addr: SocketAddr) -> SocketAddr {
     }
 }
 
-fn url_scheme_ok(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
-}
-
 fn parse_expire_param(url: &str) -> Option<u64> {
     let query = url.split_once('?')?.1;
     for pair in query.split('&') {
@@ -1529,12 +1611,16 @@ fn hide_console_tokio(cmd: &mut tokio::process::Command) {
 fn hide_console_tokio(_cmd: &mut tokio::process::Command) {}
 
 fn cursor_from_paginator<T>(paginator: &Paginator<T>, authenticated: bool) -> Option<PageCursor> {
-    paginator.ctoken.as_ref().map(|ctoken| PageCursor {
-        ctoken: ctoken.clone(),
-        endpoint: paginator.endpoint,
-        visitor_data: paginator.visitor_data.clone(),
-        authenticated,
-    })
+    paginator
+        .ctoken
+        .as_ref()
+        .filter(|ctoken| !ctoken.is_empty())
+        .map(|ctoken| PageCursor {
+            ctoken: ctoken.clone(),
+            endpoint: paginator.endpoint,
+            visitor_data: paginator.visitor_data.clone(),
+            authenticated,
+        })
 }
 
 async fn fetch_continuation<T: FromYtItem + Send>(
@@ -1545,7 +1631,7 @@ async fn fetch_continuation<T: FromYtItem + Send>(
     let query = if cursor.authenticated {
         query.authenticated()
     } else {
-        query
+        query.unauthenticated()
     };
     query
         .continuation(
@@ -1556,12 +1642,61 @@ async fn fetch_continuation<T: FromYtItem + Send>(
         .await
 }
 
-fn store_chain(state: &AppState, key: String, cursors: Vec<Option<PageCursor>>) {
+fn store_chain(
+    state: &AppState,
+    key: String,
+    cursors: Vec<Option<PageCursor>>,
+    incomplete_at: Option<u32>,
+    generation: Option<u64>,
+) -> bool {
     let mut cache = state.page_cache.lock().unwrap();
-    if cache.len() >= PAGE_CACHE_CAP && !cache.contains_key(&key) {
-        cache.clear();
+    if generation.is_some_and(|epoch| state.auth_generation.load(Ordering::Acquire) != epoch) {
+        return false;
     }
-    cache.insert(key, PageChain::new(cursors));
+    let now = Instant::now();
+    cache.retain(|_, chain| now.duration_since(chain.updated) <= PAGE_CACHE_TTL);
+    if cache.len() >= PAGE_CACHE_CAP && !cache.contains_key(&key) {
+        if let Some(victim) = cache
+            .iter()
+            .min_by_key(|(_, chain)| chain.updated)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&victim);
+        }
+    }
+    cache.insert(key, PageChain::new(cursors, incomplete_at, generation));
+    true
+}
+
+fn reject_repeated_cursor(
+    next: Option<PageCursor>,
+    seen: &HashSet<String>,
+) -> (Option<PageCursor>, bool) {
+    if next
+        .as_ref()
+        .is_some_and(|cursor| seen.contains(&cursor.ctoken))
+    {
+        (None, true)
+    } else {
+        (next, false)
+    }
+}
+
+fn check_page_epoch(state: &AppState, generation: Option<u64>) -> Result<(), ApiError> {
+    if generation.is_some_and(|epoch| state.auth_generation.load(Ordering::Acquire) != epoch) {
+        Err(ApiError::auth_unavailable())
+    } else {
+        Ok(())
+    }
+}
+
+fn account_checked_json<T>(
+    state: &AppState,
+    generation: Option<u64>,
+    payload: T,
+) -> Result<Json<T>, ApiError> {
+    check_page_epoch(state, generation)?;
+    Ok(Json(payload))
 }
 
 /// Fetches page `page` (0-based) of a YTM paginator, caching continuation cursors
@@ -1576,11 +1711,42 @@ async fn paginated_page<T, F, Fut>(
 where
     T: FromYtItem + Send,
     F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = Result<Paginator<T>, String>> + Send,
+    Fut: Future<Output = Result<Paginator<T>, ApiError>> + Send,
+{
+    paginated_page_with(
+        state,
+        key,
+        page,
+        authenticated,
+        initial,
+        |cursor| async move {
+            fetch_continuation::<T>(&state.rp, &cursor)
+                .await
+                .map_err(|err| ApiError::from_rustypipe(err, upstream_context(authenticated)))
+        },
+    )
+    .await
+}
+
+async fn paginated_page_with<T, F, Fut, C, CFut>(
+    state: &AppState,
+    key: String,
+    page: u32,
+    authenticated: bool,
+    initial: F,
+    continuation: C,
+) -> Result<(Vec<T>, Option<u32>), ApiError>
+where
+    T: FromYtItem + Send,
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<Paginator<T>, ApiError>> + Send,
+    C: Fn(PageCursor) -> CFut + Send,
+    CFut: Future<Output = Result<Paginator<T>, ApiError>> + Send,
 {
     if page > MAX_PAGE {
         return Ok((Vec::new(), None));
     }
+    let generation = authenticated.then(|| state.auth_generation.load(Ordering::Acquire));
 
     if page > 0 {
         let existing = {
@@ -1589,71 +1755,119 @@ where
             cache.retain(|_, c| now.duration_since(c.updated) <= PAGE_CACHE_TTL);
             cache
                 .get(&key)
-                .and_then(|chain| chain.cursors.get((page - 1) as usize).cloned())
+                .filter(|chain| chain.auth_generation == generation)
+                .and_then(|chain| {
+                    chain
+                        .cursors
+                        .get((page - 1) as usize)
+                        .cloned()
+                        .or_else(|| matches!(chain.cursors.last(), Some(None)).then_some(None))
+                        .map(|cursor| {
+                            (
+                                chain.revision,
+                                cursor,
+                                chain
+                                    .cursors
+                                    .iter()
+                                    .take(page as usize)
+                                    .flatten()
+                                    .map(|cursor| cursor.ctoken.clone())
+                                    .collect::<HashSet<_>>(),
+                            )
+                        })
+                })
         };
-        if let Some(cursor_opt) = existing {
+        if let Some((revision, cursor_opt, seen)) = existing {
             let Some(cursor) = cursor_opt else {
                 return Ok((Vec::new(), None));
             };
-            let next = match fetch_continuation::<T>(&state.rp, &cursor).await {
+            let next = match continuation(cursor).await {
                 Ok(next) => next,
                 Err(err) => {
-                    state.page_cache.lock().unwrap().remove(&key);
-                    return Err(ApiError::bad_gateway(err));
+                    let mut cache = state.page_cache.lock().unwrap();
+                    if cache
+                        .get(&key)
+                        .is_some_and(|chain| chain.revision == revision)
+                    {
+                        cache.remove(&key);
+                    }
+                    return Err(err);
                 }
             };
-            let next_cursor = cursor_from_paginator(&next, authenticated);
+            check_page_epoch(state, generation)?;
+            let (next_cursor, cycle) =
+                reject_repeated_cursor(cursor_from_paginator(&next, authenticated), &seen);
             let has_more = next_cursor.is_some();
             {
                 let mut cache = state.page_cache.lock().unwrap();
-                let entry = cache
-                    .entry(key)
-                    .or_insert_with(|| PageChain::new(Vec::new()));
-                if entry.cursors.len() == page as usize {
-                    entry.cursors.push(next_cursor);
-                } else if entry.cursors.len() > page as usize {
-                    entry.cursors[page as usize] = next_cursor;
-                    // Replaying a page can replace the cursor used by a later cached page.
-                    entry.revision = PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed);
+                if let Some(entry) = cache
+                    .get_mut(&key)
+                    .filter(|chain| chain.revision == revision)
+                {
+                    if entry.cursors.len() >= page as usize {
+                        // Replaying a page invalidates the cursor chain after it.
+                        let replay = entry.cursors.len() > page as usize;
+                        entry.cursors.truncate(page as usize);
+                        entry.cursors.push(next_cursor);
+                        entry.incomplete_at = cycle.then_some(page);
+                        if replay {
+                            entry.revision = PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    entry.updated = Instant::now();
                 }
-                entry.updated = Instant::now();
             }
             return Ok((next.items, if has_more { Some(page + 1) } else { None }));
         }
     }
 
     // Page 0, or a cache miss: start from the first page and walk to `page`.
-    let first = initial().await.map_err(ApiError::bad_gateway)?;
+    let first = initial().await?;
+    check_page_epoch(state, generation)?;
     let first_cursor = cursor_from_paginator(&first, authenticated);
     let mut cursors: Vec<Option<PageCursor>> = vec![first_cursor.clone()];
     if page == 0 {
         let has_more = first_cursor.is_some();
-        store_chain(state, key, cursors);
+        if !store_chain(state, key, cursors, None, generation) {
+            return Err(ApiError::auth_unavailable());
+        }
         return Ok((first.items, if has_more { Some(1) } else { None }));
     }
 
     let mut items = Vec::new();
     let mut cursor = first_cursor;
+    let mut seen = HashSet::new();
+    let mut incomplete_at = None;
     for current_page in 1..=page {
         let Some(cur) = cursor.clone() else {
             cursors.push(None);
-            store_chain(state, key, cursors);
+            if !store_chain(state, key, cursors, incomplete_at, generation) {
+                return Err(ApiError::auth_unavailable());
+            }
             return Ok((Vec::new(), None));
         };
-        let next = fetch_continuation::<T>(&state.rp, &cur)
-            .await
-            .map_err(ApiError::bad_gateway)?;
-        let next_cursor = cursor_from_paginator(&next, authenticated);
+        seen.insert(cur.ctoken.clone());
+        let next = continuation(cur).await?;
+        check_page_epoch(state, generation)?;
+        let (next_cursor, cycle) =
+            reject_repeated_cursor(cursor_from_paginator(&next, authenticated), &seen);
+        if cycle {
+            incomplete_at = Some(current_page);
+        }
         cursors.push(next_cursor.clone());
         items = next.items;
         cursor = next_cursor;
         if cursor.is_none() && current_page < page {
-            store_chain(state, key, cursors);
+            if !store_chain(state, key, cursors, incomplete_at, generation) {
+                return Err(ApiError::auth_unavailable());
+            }
             return Ok((Vec::new(), None));
         }
     }
     let has_more = cursor.is_some();
-    store_chain(state, key, cursors);
+    if !store_chain(state, key, cursors, incomplete_at, generation) {
+        return Err(ApiError::auth_unavailable());
+    }
     Ok((items, if has_more { Some(page + 1) } else { None }))
 }
 
@@ -1661,52 +1875,93 @@ async fn music_playlist_with_session(
     state: &AppState,
     id: &str,
 ) -> Result<(MusicPlaylist, bool), ApiError> {
-    if state.has_session() {
-        if let Ok(playlist) = state.rp.query().authenticated().music_playlist(id).await {
-            return Ok((playlist, true));
+    let account_failure = if state.has_session() {
+        match state.rp.query().authenticated().music_playlist(id).await {
+            Ok(playlist) => return Ok((playlist, true)),
+            Err(error) => Some(account_error(error)),
         }
+    } else {
+        None
+    };
+    if let Some(error) = account_failure
+        .as_ref()
+        .filter(|err| err.code == api_error::ApiErrorCode::RateLimited)
+    {
+        return Err(error.clone());
     }
     state
         .rp
         .query()
+        .unauthenticated()
         .music_playlist(id)
         .await
         .map(|p| (p, false))
-        .map_err(ApiError::bad_gateway)
+        .map_err(guest_error)
+        .map_err(|error| account_failure.map_or(error.clone(), |old| old.prefer_specific(error)))
 }
 
-async fn music_album_with_session(state: &AppState, id: &str) -> Result<MusicAlbum, ApiError> {
-    if state.has_session() {
-        if let Ok(album) = state.rp.query().authenticated().music_album(id).await {
-            return Ok(album);
+async fn music_album_with_session(
+    state: &AppState,
+    id: &str,
+) -> Result<(MusicAlbum, bool), ApiError> {
+    let account_failure = if state.has_session() {
+        match state.rp.query().authenticated().music_album(id).await {
+            Ok(album) => return Ok((album, true)),
+            Err(error) => Some(account_error(error)),
         }
+    } else {
+        None
+    };
+    if let Some(error) = account_failure
+        .as_ref()
+        .filter(|err| err.code == api_error::ApiErrorCode::RateLimited)
+    {
+        return Err(error.clone());
     }
     state
         .rp
         .query()
+        .unauthenticated()
         .music_album(id)
         .await
-        .map_err(ApiError::bad_gateway)
+        .map(|album| (album, false))
+        .map_err(guest_error)
+        .map_err(|error| account_failure.map_or(error.clone(), |old| old.prefer_specific(error)))
 }
 
-async fn music_artist_with_session(state: &AppState, id: &str) -> Result<MusicArtist, ApiError> {
-    if state.has_session() {
-        if let Ok(artist) = state
+async fn music_artist_with_session(
+    state: &AppState,
+    id: &str,
+) -> Result<(MusicArtist, bool), ApiError> {
+    let account_failure = if state.has_session() {
+        match state
             .rp
             .query()
             .authenticated()
             .music_artist(id, true)
             .await
         {
-            return Ok(artist);
+            Ok(artist) => return Ok((artist, true)),
+            Err(error) => Some(account_error(error)),
         }
+    } else {
+        None
+    };
+    if let Some(error) = account_failure
+        .as_ref()
+        .filter(|err| err.code == api_error::ApiErrorCode::RateLimited)
+    {
+        return Err(error.clone());
     }
     state
         .rp
         .query()
+        .unauthenticated()
         .music_artist(id, true)
         .await
-        .map_err(ApiError::bad_gateway)
+        .map(|artist| (artist, false))
+        .map_err(guest_error)
+        .map_err(|error| account_failure.map_or(error.clone(), |old| old.prefer_specific(error)))
 }
 
 fn canonical_search_kind(raw: &str) -> Option<&'static str> {
@@ -1733,18 +1988,30 @@ fn normalized_cache_query(query: &str) -> String {
 fn search_cache_get(state: &AppState, key: &str) -> Option<PluginSearchResult> {
     let mut cache = state.search_cache.lock().unwrap();
     let now = Instant::now();
-    cache.retain(|_, entry| now.duration_since(entry.at) <= SEARCH_CACHE_TTL);
-    cache.get(key).map(|entry| entry.result.clone())
+    cache.retain(|_, entry| now.duration_since(entry.at) <= entry.ttl);
+    cache.get_mut(key).map(|entry| {
+        entry.last_used = now;
+        entry.result.clone()
+    })
 }
 
 fn search_cache_put(state: &AppState, key: String, result: &PluginSearchResult) {
+    search_cache_put_with_ttl(state, key, result, SEARCH_CACHE_TTL);
+}
+
+fn search_cache_put_with_ttl(
+    state: &AppState,
+    key: String,
+    result: &PluginSearchResult,
+    ttl: Duration,
+) {
     let mut cache = state.search_cache.lock().unwrap();
     let now = Instant::now();
-    cache.retain(|_, entry| now.duration_since(entry.at) <= SEARCH_CACHE_TTL);
+    cache.retain(|_, entry| now.duration_since(entry.at) <= entry.ttl);
     if cache.len() >= SEARCH_CACHE_CAP && !cache.contains_key(&key) {
         if let Some(victim) = cache
             .iter()
-            .min_by_key(|(_, entry)| entry.at)
+            .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| key.clone())
         {
             cache.remove(&victim);
@@ -1755,14 +2022,18 @@ fn search_cache_put(state: &AppState, key: String, result: &PluginSearchResult) 
         CachedSearch {
             result: result.clone(),
             at: now,
+            last_used: now,
+            ttl,
         },
     );
 }
 
 fn home_cache_get(state: &AppState) -> Option<PluginHomeFeed> {
     let mut cache = state.home_cache.lock().unwrap();
-    if let Some(entry) = cache.as_ref() {
-        if entry.at.elapsed() <= HOME_CACHE_TTL {
+    if let Some((generation, entry)) = cache.as_ref() {
+        if *generation == state.auth_generation.load(Ordering::Acquire)
+            && entry.at.elapsed() <= HOME_CACHE_TTL
+        {
             return Some(entry.feed.clone());
         }
     }
@@ -1770,16 +2041,23 @@ fn home_cache_get(state: &AppState) -> Option<PluginHomeFeed> {
     None
 }
 
-fn home_cache_put(state: &AppState, feed: &PluginHomeFeed) {
-    *state.home_cache.lock().unwrap() = Some(CachedHome {
-        feed: feed.clone(),
-        at: Instant::now(),
-    });
+fn home_cache_put(state: &AppState, feed: &PluginHomeFeed, generation: u64) -> bool {
+    let mut cache = state.home_cache.lock().unwrap();
+    if state.auth_generation.load(Ordering::Acquire) != generation {
+        return false;
+    }
+    *cache = Some((
+        generation,
+        CachedHome {
+            feed: feed.clone(),
+            at: Instant::now(),
+        },
+    ));
+    true
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let auth = state.auth_status();
-    Json(json!({
+async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
+    let mut body = json!({
         "ok": true,
         "status": "ok",
         "service": "ciacco-ytm-bridge",
@@ -1787,9 +2065,15 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "authRequired": true,
         "serviceRunning": true,
         "ytDlp": state.yt_dlp_bin.is_some(),
-        "authenticated": auth.authenticated,
-        "authMethod": auth.method,
-    }))
+    });
+    // The supervisor may probe before loading its credential. No account details
+    // are disclosed to unauthenticated or audio-matching callers.
+    if bearer_authorized(&state.bearer_token, &headers) {
+        let auth = state.auth_status();
+        body["authenticated"] = json!(auth.authenticated);
+        body["authMethod"] = json!(auth.method);
+    }
+    Json(body)
 }
 
 fn clear_personalized_caches(state: &AppState) {
@@ -1842,10 +2126,7 @@ async fn auth_start_device(
         return Ok(Json(state.auth_status()));
     }
 
-    let code =
-        state.rp.user_auth_get_code().await.map_err(|_| {
-            ApiError::bad_gateway("No se pudo iniciar el inicio de sesión de YouTube.")
-        })?;
+    let code = state.rp.user_auth_get_code().await.map_err(account_error)?;
     let verification_url = code.verification_url.clone();
     let user_code = code.user_code.clone();
     let expires_in = code.expires_in;
@@ -1876,13 +2157,16 @@ async fn auth_start_device(
             .auth
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if runtime.state != "pending" {
+        if runtime.state != "pending"
+            || worker_state.auth_generation.load(Ordering::SeqCst) != generation
+        {
             return;
         }
         runtime.task = None;
         match result {
             Ok(()) => {
                 worker_state.has_oauth.store(true, Ordering::Release);
+                worker_state.auth_generation.fetch_add(1, Ordering::SeqCst);
                 *runtime = AuthRuntime::connected();
                 drop(runtime);
                 clear_personalized_caches(&worker_state);
@@ -1937,6 +2221,7 @@ async fn auth_logout(
     }
     state.has_oauth.store(false, Ordering::Release);
     state.has_cookie.store(false, Ordering::Release);
+    state.auth_generation.fetch_add(1, Ordering::SeqCst);
     clear_personalized_caches(&state);
     revoke_compatibility_access(&state).map_err(ApiError::bad_gateway)?;
     Ok(Json(state.auth_status()))
@@ -2144,8 +2429,11 @@ async fn home(
     if let Some(feed) = home_cache_get(&state) {
         return Ok(Json(feed));
     }
+    let generation = state.auth_generation.load(Ordering::Acquire);
     let prepared = build_home(Arc::clone(&state), false).await?;
-    home_cache_put(&state, &prepared.feed);
+    if !home_cache_put(&state, &prepared.feed, generation) {
+        return Err(ApiError::auth_unavailable());
+    }
     Ok(Json(prepared.feed))
 }
 
@@ -2195,7 +2483,7 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
     // No preview if a fallback must still fetch and place a recommendation shelf.
     let mut deferred = (guest_only && !music_home_shelves.is_empty()).then(Vec::new);
     let mut discovery_shelves = Vec::new();
-    let mut first_error: Option<String> = None;
+    let mut first_error: Option<ApiError> = None;
     let mut guest_seed: Option<String> = None;
     let mut first_new_album_id: Option<String> = None;
 
@@ -2267,7 +2555,7 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
                 });
             }
         }
-        Err(err) => first_error = Some(err.to_string()),
+        Err(err) => first_error = Some(guest_error(err)),
     }
 
     match new_albums {
@@ -2288,7 +2576,12 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
             }
         }
         Err(err) => {
-            first_error.get_or_insert(err.to_string());
+            let error = guest_error(err);
+            first_error = Some(
+                first_error
+                    .take()
+                    .map_or(error.clone(), |old| old.prefer_specific(error)),
+            );
         }
     }
 
@@ -2316,7 +2609,12 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
             }
         }
         Err(err) => {
-            first_error.get_or_insert(err.to_string());
+            let error = guest_error(err);
+            first_error = Some(
+                first_error
+                    .take()
+                    .map_or(error.clone(), |old| old.prefer_specific(error)),
+            );
         }
     }
 
@@ -2504,8 +2802,8 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
     shelves.extend(discovery_shelves);
 
     if shelves.is_empty() {
-        if let Some(message) = first_error {
-            return Err(ApiError::bad_gateway(message));
+        if let Some(error) = first_error {
+            return Err(error);
         }
     }
     Ok(PreparedHome {
@@ -2560,7 +2858,7 @@ async fn search(
                             .music_search_tracks(qs.as_str())
                             .await
                             .map(|res| res.items)
-                            .map_err(|e| e.to_string())
+                            .map_err(guest_error)
                     }
                 })
                 .await?;
@@ -2584,7 +2882,7 @@ async fn search(
                             .music_search_videos(qs.as_str())
                             .await
                             .map(|res| res.items)
-                            .map_err(|e| e.to_string())
+                            .map_err(guest_error)
                     }
                 })
                 .await?;
@@ -2608,7 +2906,7 @@ async fn search(
                             .music_search_albums(qs.as_str())
                             .await
                             .map(|res| res.items)
-                            .map_err(|e| e.to_string())
+                            .map_err(guest_error)
                     }
                 })
                 .await?;
@@ -2633,7 +2931,7 @@ async fn search(
                             .music_search_playlists(qs.as_str(), community)
                             .await
                             .map(|res| res.items)
-                            .map_err(|e| e.to_string())
+                            .map_err(guest_error)
                     }
                 })
                 .await?;
@@ -2657,7 +2955,7 @@ async fn search(
                             .music_search_artists(qs.as_str())
                             .await
                             .map(|res| res.items)
-                            .map_err(|e| e.to_string())
+                            .map_err(guest_error)
                     }
                 })
                 .await?;
@@ -2713,7 +3011,7 @@ async fn combined_search(
                         .music_search_tracks(qs.as_str())
                         .await
                         .map(|res| res.items)
-                        .map_err(|e| e.to_string())
+                        .map_err(guest_error)
                 }
             },
         )
@@ -2733,7 +3031,7 @@ async fn combined_search(
                         .music_search_albums(qs.as_str())
                         .await
                         .map(|res| res.items)
-                        .map_err(|e| e.to_string())
+                        .map_err(guest_error)
                 }
             },
         )
@@ -2753,7 +3051,7 @@ async fn combined_search(
                         .music_search_artists(qs.as_str())
                         .await
                         .map(|res| res.items)
-                        .map_err(|e| e.to_string())
+                        .map_err(guest_error)
                 }
             },
         )
@@ -2772,7 +3070,7 @@ async fn combined_search(
                         .music_search_playlists(qs.as_str(), false)
                         .await
                         .map(|res| res.items)
-                        .map_err(|e| e.to_string())
+                        .map_err(guest_error)
                 }
             },
         )
@@ -2804,9 +3102,11 @@ async fn combined_search(
                     }
                 }
                 Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
+                    first_error = Some(
+                        first_error
+                            .take()
+                            .map_or(error.clone(), |old| old.prefer_specific(error)),
+                    );
                 }
             }
         };
@@ -2824,6 +3124,7 @@ async fn combined_search(
 
     match tracks {
         Ok((rows, next)) => {
+            let rows = pagination::dedup_exact_tracks(rows);
             if let Some(next) = next {
                 next_page = Some(next_page.map_or(next, |current| current.max(next)));
             }
@@ -2837,13 +3138,25 @@ async fn combined_search(
                 items: dedupe_search_items(fallback_items),
                 next_page,
             };
-            search_cache_put(state, cache_key.clone(), &fallback_result);
+            search_cache_put_with_ttl(
+                state,
+                cache_key.clone(),
+                &fallback_result,
+                SEARCH_FALLBACK_TTL,
+            );
+
+            let Ok(background_slot) =
+                Arc::clone(&state.search_background_slots).try_acquire_owned()
+            else {
+                return Ok(fallback_result);
+            };
 
             let background_state = Arc::clone(state);
             let background_other = other_items.clone();
             let background_cache_key = cache_key.clone();
             let background_next_page = next_page;
             let mut task = tokio::spawn(async move {
+                let _slot = background_slot;
                 let enriched = enrich_track_items(&background_state, rows, "").await;
                 let items = enriched
                     .into_iter()
@@ -2862,18 +3175,15 @@ async fn combined_search(
                     return Ok(PluginSearchResult { items, next_page });
                 }
                 Ok(Err(_)) => return Ok(fallback_result),
-                Err(_) => {
-                    tokio::spawn(async move {
-                        let _ = task.await;
-                    });
-                    return Ok(fallback_result);
-                }
+                Err(_) => return Ok(fallback_result),
             }
         }
         Err(error) => {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+            first_error = Some(
+                first_error
+                    .take()
+                    .map_or(error.clone(), |old| old.prefer_specific(error)),
+            );
         }
     }
 
@@ -2896,8 +3206,11 @@ async fn get_album(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<PluginAlbumDetail>, ApiError> {
     check_auth(&state, &headers)?;
+    let generation = state.auth_generation.load(Ordering::Acquire);
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid album id"))?;
-    let album = music_album_with_session(&state, id).await?;
+    let (album, used_auth) = music_album_with_session(&state, id).await?;
+    let generation = used_auth.then_some(generation);
+    check_page_epoch(&state, generation)?;
 
     let album_meta = PluginAlbum {
         remote_id: album.id.clone(),
@@ -2908,10 +3221,14 @@ async fn get_album(
     };
     let tracks = enrich_track_items(&state, album.tracks.clone(), &album.name).await;
 
-    Ok(Json(PluginAlbumDetail {
-        album: album_meta,
-        tracks,
-    }))
+    account_checked_json(
+        &state,
+        generation,
+        PluginAlbumDetail {
+            album: album_meta,
+            tracks,
+        },
+    )
 }
 
 async fn get_playlist(
@@ -2920,8 +3237,11 @@ async fn get_playlist(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<PluginPlaylistDetail>, ApiError> {
     check_auth(&state, &headers)?;
+    let generation = state.auth_generation.load(Ordering::Acquire);
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid playlist id"))?;
     let (playlist, used_auth) = music_playlist_with_session(&state, id).await?;
+    let generation = used_auth.then_some(generation);
+    check_page_epoch(&state, generation)?;
 
     let playlist_meta = PluginPlaylist {
         remote_id: playlist.id.clone(),
@@ -2937,8 +3257,13 @@ async fn get_playlist(
     let started = Instant::now();
     let mut pages = 0usize;
     let mut incomplete = false;
+    let mut seen_tokens = HashSet::new();
     while let Some(token) = ctoken.take() {
-        if pages >= MAX_PLAYLIST_PAGES || started.elapsed() >= PLAYLIST_TIME_BUDGET {
+        check_page_epoch(&state, generation)?;
+        if pages >= MAX_PLAYLIST_PAGES
+            || started.elapsed() >= PLAYLIST_TIME_BUDGET
+            || !seen_tokens.insert(token.clone())
+        {
             incomplete = true;
             break;
         }
@@ -2948,11 +3273,14 @@ async fn get_playlist(
         } else {
             query
         };
-        match query
-            .continuation::<TrackItem, _>(token.as_str(), endpoint, visitor.as_deref())
-            .await
+        let remaining = PLAYLIST_TIME_BUDGET.saturating_sub(started.elapsed());
+        match tokio::time::timeout(
+            remaining,
+            query.continuation::<TrackItem, _>(token.as_str(), endpoint, visitor.as_deref()),
+        )
+        .await
         {
-            Ok(page) => {
+            Ok(Ok(page)) => {
                 tracks.extend(page.items);
                 ctoken = page.ctoken;
                 if page.visitor_data.is_some() {
@@ -2960,21 +3288,30 @@ async fn get_playlist(
                 }
                 pages += 1;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 eprintln!("playlist continuation failed for {id}: {err}");
+                incomplete = true;
+                break;
+            }
+            Err(_) => {
                 incomplete = true;
                 break;
             }
         }
     }
 
+    check_page_epoch(&state, generation)?;
     let mapped = enrich_track_items(&state, tracks, "").await;
 
-    Ok(Json(PluginPlaylistDetail {
-        playlist: playlist_meta,
-        tracks: mapped,
-        incomplete,
-    }))
+    account_checked_json(
+        &state,
+        generation,
+        PluginPlaylistDetail {
+            playlist: playlist_meta,
+            tracks: mapped,
+            incomplete,
+        },
+    )
 }
 
 async fn get_artist(
@@ -2983,8 +3320,11 @@ async fn get_artist(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&state, &headers)?;
+    let generation = state.auth_generation.load(Ordering::Acquire);
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid artist id"))?;
-    let artist = music_artist_with_session(&state, id).await?;
+    let (artist, used_auth) = music_artist_with_session(&state, id).await?;
+    let generation = used_auth.then_some(generation);
+    check_page_epoch(&state, generation)?;
 
     let artist_meta = PluginArtist {
         remote_id: artist.id.clone(),
@@ -3005,15 +3345,19 @@ async fn get_artist(
         .map(|a| map_artist_item(&state, a))
         .collect();
 
-    Ok(Json(json!({
-        "artist": artist_meta,
-        "description": artist.description,
-        "tracks": tracks,
-        "albums": albums,
-        "playlists": playlists,
-        "similarArtists": similar,
-        "radioId": artist.radio_id,
-    })))
+    account_checked_json(
+        &state,
+        generation,
+        json!({
+            "artist": artist_meta,
+            "description": artist.description,
+            "tracks": tracks,
+            "albums": albums,
+            "playlists": playlists,
+            "similarArtists": similar,
+            "radioId": artist.radio_id,
+        }),
+    )
 }
 
 fn artist_tracks_playlist_id(raw: Option<&str>) -> Result<Option<&str>, String> {
@@ -3088,12 +3432,9 @@ async fn fetch_public_artist_tracks(
         paginated_page::<TrackItem, _, _>(state, chain_key.to_owned(), page, false, || async {
             // Always public, even if the player has connected a YouTube account.
             let query = state.rp.query().unauthenticated();
-            let artist = query
-                .music_artist(id, false)
-                .await
-                .map_err(|err| err.to_string())?;
-            let Some(playlist_id) =
-                artist_tracks_playlist_id(artist.tracks_playlist_id.as_deref())?
+            let artist = query.music_artist(id, false).await.map_err(guest_error)?;
+            let Some(playlist_id) = artist_tracks_playlist_id(artist.tracks_playlist_id.as_deref())
+                .map_err(ApiError::bad_gateway)?
             else {
                 coverage = ArtistTracksCoverage::Popular;
                 let mut popular = Paginator::default();
@@ -3104,10 +3445,17 @@ async fn fetch_public_artist_tracks(
                 .music_playlist(playlist_id)
                 .await
                 .map(|playlist| playlist.tracks)
-                .map_err(|err| err.to_string())
+                .map_err(guest_error)
         })
         .await?;
     let (next_page, incomplete) = artist_tracks_continuation(coverage, next_page);
+    let cycle_truncated = state
+        .page_cache
+        .lock()
+        .unwrap()
+        .get(chain_key)
+        .and_then(|chain| chain.incomplete_at)
+        .is_some_and(|truncated_at| page >= truncated_at);
     // List metadata is sufficient; do not issue one enrichment request per song.
     let tracks = tracks
         .iter()
@@ -3118,7 +3466,7 @@ async fn fetch_public_artist_tracks(
             tracks,
             next_page,
             coverage,
-            incomplete,
+            incomplete: incomplete || cycle_truncated,
         },
         chain_revision: artist_page_revision(state, chain_key, page),
     })
@@ -3145,7 +3493,7 @@ async fn get_radio(
                     rp.query()
                         .music_radio_track(id_owned.as_str())
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(guest_error)
                 }
             })
             .await?
@@ -3157,7 +3505,7 @@ async fn get_radio(
                     rp.query()
                         .music_radio_playlist(id_owned.as_str())
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(guest_error)
                 }
             })
             .await?
@@ -3173,24 +3521,17 @@ async fn get_radio(
                             .query()
                             .music_artist(artist_id.as_str(), false)
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(guest_error)?;
                         let radio_id = artist
                             .radio_id
-                            .ok_or_else(|| "Artist has no radio".to_string())?;
+                            .ok_or_else(|| ApiError::not_found("Artist has no radio"))?;
                         rp.query()
                             .music_radio(radio_id.as_str())
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(guest_error)
                     }
                 })
-                .await
-                .map_err(|err| {
-                    if err.message == "Artist has no radio" {
-                        ApiError::not_found(err.message)
-                    } else {
-                        err
-                    }
-                })?;
+                .await?;
             (tracks, next)
         }
         other => {
@@ -3200,6 +3541,7 @@ async fn get_radio(
         }
     };
 
+    let tracks = pagination::dedup_exact_tracks(tracks);
     let rows = pagination::merge_pages([enrich_track_items(&state, tracks, "").await]);
     Ok(Json(PluginTracksPage {
         tracks: rows,
@@ -3215,17 +3557,14 @@ async fn get_related(
     check_auth(&state, &headers)?;
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid track id"))?;
     let query = state.rp.query();
-    let details = query
-        .music_details(id)
-        .await
-        .map_err(ApiError::bad_gateway)?;
+    let details = query.music_details(id).await.map_err(guest_error)?;
     let related_id = details
         .related_id
         .ok_or_else(|| ApiError::not_found("No related content for this track"))?;
     let related = query
         .music_related(related_id.as_str())
         .await
-        .map_err(ApiError::bad_gateway)?;
+        .map_err(guest_error)?;
     let (tracks, other_versions) = tokio::join!(
         enrich_track_items(&state, related.tracks.clone(), ""),
         enrich_track_items(&state, related.other_versions.clone(), ""),
@@ -3251,17 +3590,14 @@ async fn get_lyrics(
         .get_or_load(id.to_owned(), id, lyrics_fit_cache, || async {
             // Unlike account collections, lyrics are always fetched as a guest.
             let query = state.rp.query().unauthenticated();
-            let details = query
-                .music_details(id)
-                .await
-                .map_err(ApiError::bad_gateway)?;
+            let details = query.music_details(id).await.map_err(guest_error)?;
             let lyrics_id = details
                 .lyrics_id
                 .ok_or_else(|| ApiError::not_found("Track has no lyrics"))?;
             let lyrics = query
                 .music_lyrics(lyrics_id.as_str())
                 .await
-                .map_err(ApiError::bad_gateway)?;
+                .map_err(guest_error)?;
             Ok::<_, ApiError>(json!({
                 "body": lyrics.body,
                 "footer": lyrics.footer,
@@ -3284,10 +3620,9 @@ async fn user_playlists(
     Query(params): Query<PageParams>,
 ) -> Result<Json<PluginPlaylistsPage>, ApiError> {
     check_auth(&state, &headers)?;
+    let generation = Some(state.auth_generation.load(Ordering::Acquire));
     if !state.has_cookie() {
-        return Err(ApiError::unauthorized(
-            "La importación de listas necesita cookies web de YouTube Music. OAuth por sí solo no habilita esta operación.",
-        ));
+        return Err(ApiError::web_account_required());
     }
     let rp = state.rp.clone();
     let (items, next_page) = paginated_page::<MusicPlaylistItem, _, _>(
@@ -3302,15 +3637,19 @@ async fn user_playlists(
                     .authenticated()
                     .music_saved_playlists()
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(account_error)
             }
         },
     )
     .await?;
-    Ok(Json(PluginPlaylistsPage {
-        playlists: items.iter().map(|p| map_playlist(&state, p)).collect(),
-        next_page,
-    }))
+    account_checked_json(
+        &state,
+        generation,
+        PluginPlaylistsPage {
+            playlists: items.iter().map(|p| map_playlist(&state, p)).collect(),
+            next_page,
+        },
+    )
 }
 
 async fn user_likes(
@@ -3319,10 +3658,9 @@ async fn user_likes(
     Query(params): Query<PageParams>,
 ) -> Result<Json<PluginTracksPage>, ApiError> {
     check_auth(&state, &headers)?;
+    let generation = Some(state.auth_generation.load(Ordering::Acquire));
     if !state.has_cookie() {
-        return Err(ApiError::unauthorized(
-            "La importación de Me gusta necesita cookies web de YouTube Music. OAuth por sí solo no habilita esta operación.",
-        ));
+        return Err(ApiError::web_account_required());
     }
     let rp = state.rp.clone();
     let (items, next_page) = paginated_page::<TrackItem, _, _>(
@@ -3338,16 +3676,21 @@ async fn user_likes(
                     .music_liked_tracks()
                     .await
                     .map(|playlist| playlist.tracks)
-                    .map_err(|e| e.to_string())
+                    .map_err(account_error)
             }
         },
     )
     .await?;
+    check_page_epoch(&state, generation)?;
     let rows = enrich_track_items(&state, items, "").await;
-    Ok(Json(PluginTracksPage {
-        tracks: rows,
-        next_page,
-    }))
+    account_checked_json(
+        &state,
+        generation,
+        PluginTracksPage {
+            tracks: rows,
+            next_page,
+        },
+    )
 }
 
 async fn user_subscriptions(
@@ -3356,10 +3699,9 @@ async fn user_subscriptions(
     Query(params): Query<PageParams>,
 ) -> Result<Json<PluginSubscriptionsPage>, ApiError> {
     check_auth(&state, &headers)?;
+    let generation = Some(state.auth_generation.load(Ordering::Acquire));
     if !state.has_cookie() {
-        return Err(ApiError::unauthorized(
-            "La importación de suscripciones necesita cookies web de YouTube Music. OAuth por sí solo no habilita esta operación.",
-        ));
+        return Err(ApiError::web_account_required());
     }
     let rp = state.rp.clone();
     let artists_rp = rp.clone();
@@ -3376,7 +3718,7 @@ async fn user_subscriptions(
                         .authenticated()
                         .music_saved_artists()
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(account_error)
                 }
             },
         ),
@@ -3392,17 +3734,22 @@ async fn user_subscriptions(
                         .authenticated()
                         .subscription_feed()
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(account_error)
                 }
             },
         ),
     )?;
+    check_page_epoch(&state, generation)?;
     let rows = enrich_video_items(&state, tracks).await;
-    Ok(Json(PluginSubscriptionsPage {
-        artists: artists.iter().map(|a| map_artist_item(&state, a)).collect(),
-        tracks: rows,
-        next_page: tracks_next.or(artists_next),
-    }))
+    account_checked_json(
+        &state,
+        generation,
+        PluginSubscriptionsPage {
+            artists: artists.iter().map(|a| map_artist_item(&state, a)).collect(),
+            tracks: rows,
+            next_page: tracks_next.or(artists_next),
+        },
+    )
 }
 
 fn media_filename(remote_id: &str, prefer_low: bool) -> String {
@@ -3413,12 +3760,14 @@ fn media_filename(remote_id: &str, prefer_low: bool) -> String {
     }
 }
 
-fn local_media_stream(state: &AppState, filename: &str, prefer_low: bool) -> ResolvedStream {
+fn local_media_stream(
+    state: &AppState,
+    filename: &str,
+    prefer_low: bool,
+    token: &str,
+) -> ResolvedStream {
     let mut headers = HashMap::new();
-    headers.insert(
-        "Authorization".to_string(),
-        format!("Bearer {}", state.bearer_token),
-    );
+    headers.insert("Authorization".to_string(), format!("Bearer {token}"));
     ResolvedStream {
         url: format!(
             "http://{}/v1/media/{filename}",
@@ -3433,12 +3782,14 @@ fn local_media_stream(state: &AppState, filename: &str, prefer_low: bool) -> Res
     }
 }
 
-fn local_audio_stream(state: &AppState, remote_id: &str, meta: &AudioMeta) -> ResolvedStream {
+fn local_audio_stream(
+    state: &AppState,
+    remote_id: &str,
+    meta: &AudioMeta,
+    token: &str,
+) -> ResolvedStream {
     let mut headers = HashMap::new();
-    headers.insert(
-        "Authorization".to_string(),
-        format!("Bearer {}", state.bearer_token),
-    );
+    headers.insert("Authorization".to_string(), format!("Bearer {token}"));
     ResolvedStream {
         url: format!(
             "http://{}/v1/audio/{remote_id}",
@@ -3526,7 +3877,7 @@ impl ProxyTrack {
     async fn ensure_primary(
         self: &Arc<Self>,
         state: &Arc<AppState>,
-    ) -> Result<(UpstreamStream, AudioMeta), String> {
+    ) -> Result<(UpstreamStream, AudioMeta), ApiError> {
         if let Some(ready) = self.ready_primary().await {
             return Ok(ready);
         }
@@ -3550,7 +3901,8 @@ impl ProxyTrack {
                 mime: announced.mime.clone(),
                 total_len: announced.total_len,
             });
-            validate_primary_refresh(&expected, announced, &upstream, &meta)?;
+            validate_primary_refresh(&expected, announced, &upstream, &meta)
+                .map_err(|_| ApiError::stale_stream())?;
         }
         if let Some(itag) = upstream.itag {
             self.desired_itag.store(itag, Ordering::Release);
@@ -3564,17 +3916,19 @@ impl ProxyTrack {
         self: &Arc<Self>,
         state: &Arc<AppState>,
         stale_url: &str,
-    ) -> Result<UpstreamStream, String> {
+    ) -> Result<UpstreamStream, ApiError> {
         let _guard = self.primary_resolve.lock().await;
         if let Some(current) = self.primary.read().await.clone() {
             if current.url != stale_url && current.is_valid() {
                 return Ok(current);
             }
         }
-        let announced =
-            self.meta.read().await.clone().ok_or_else(|| {
-                "no se puede refrescar el audio sin metadatos anunciados".to_string()
-            })?;
+        let announced = self
+            .meta
+            .read()
+            .await
+            .clone()
+            .ok_or_else(ApiError::stale_stream)?;
         let previous = self
             .primary
             .read()
@@ -3589,9 +3943,20 @@ impl ProxyTrack {
                 total_len: announced.total_len,
             });
         let wanted = Some(self.desired_itag.load(Ordering::Acquire));
+        // A URL rejected by the proxy must never remain eligible in the cache
+        // merely because its advertised expiration is in the future.
+        if let Some(current) = self.primary.write().await.as_mut() {
+            if current.url == stale_url {
+                current.expires_unix = 0;
+            }
+        }
         let (upstream, meta) =
             resolve_primary_with_fallback(state, &self.remote_id, wanted).await?;
-        validate_primary_refresh(&previous, &announced, &upstream, &meta)?;
+        validate_primary_refresh(&previous, &announced, &upstream, &meta)
+            .map_err(|_| ApiError::stale_stream())?;
+        if upstream.url == stale_url || !upstream.is_valid() {
+            return Err(ApiError::stale_stream());
+        }
         *self.primary.write().await = Some(upstream.clone());
         if self.meta.read().await.is_none() {
             *self.meta.write().await = Some(meta);
@@ -3602,7 +3967,7 @@ impl ProxyTrack {
     async fn ensure_secondary(
         self: &Arc<Self>,
         state: &Arc<AppState>,
-    ) -> Result<UpstreamStream, String> {
+    ) -> Result<UpstreamStream, ApiError> {
         if let Some(current) = self.ready_secondary().await {
             return Ok(current);
         }
@@ -3613,7 +3978,7 @@ impl ProxyTrack {
         let yt_dlp_bin = state
             .yt_dlp_bin
             .as_ref()
-            .ok_or_else(|| "yt-dlp no está disponible para rangos completos".to_string())?;
+            .ok_or_else(ApiError::upstream_unavailable)?;
         let announced = self.meta.read().await.clone();
         let wanted = self
             .secondary
@@ -3630,7 +3995,11 @@ impl ProxyTrack {
             announced.as_ref().map(|meta| meta.mime.as_str()),
         )
         .await?;
-        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)?;
+        if announced.is_some() && upstream.itag != Some(wanted) {
+            return Err(ApiError::stale_stream());
+        }
+        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)
+            .map_err(|_| ApiError::upstream_unavailable())?;
         if announced.is_none() {
             if let Some(itag) = upstream.itag {
                 self.desired_itag.store(itag, Ordering::Release);
@@ -3647,17 +4016,23 @@ impl ProxyTrack {
         self: &Arc<Self>,
         state: &Arc<AppState>,
         stale_url: &str,
-    ) -> Result<UpstreamStream, String> {
+    ) -> Result<UpstreamStream, ApiError> {
         let _guard = self.secondary_resolve.lock().await;
         if let Some(current) = self.ready_secondary().await {
             if current.url != stale_url {
                 return Ok(current);
             }
         }
+        // A failed/cancelled refresh must not leave the rejected URL reusable.
+        if let Some(current) = self.secondary.write().await.as_mut() {
+            if current.url == stale_url {
+                current.expires_unix = 0;
+            }
+        }
         let yt_dlp_bin = state
             .yt_dlp_bin
             .as_ref()
-            .ok_or_else(|| "yt-dlp no está disponible para rangos completos".to_string())?;
+            .ok_or_else(ApiError::upstream_unavailable)?;
         let announced = self.meta.read().await.clone();
         let wanted = self
             .secondary
@@ -3674,7 +4049,14 @@ impl ProxyTrack {
             announced.as_ref().map(|meta| meta.mime.as_str()),
         )
         .await?;
-        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)?;
+        if upstream.url == stale_url
+            || !upstream.is_valid()
+            || (announced.is_some() && upstream.itag != Some(wanted))
+        {
+            return Err(ApiError::stale_stream());
+        }
+        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)
+            .map_err(|_| ApiError::upstream_unavailable())?;
         if announced.is_none() {
             if let Some(itag) = upstream.itag {
                 self.desired_itag.store(itag, Ordering::Release);
@@ -3716,7 +4098,7 @@ fn parse_youtube_visitor_data(html: &str) -> Option<String> {
         .then_some(decoded)
 }
 
-async fn visionos_visitor_data(state: &AppState) -> Result<String, String> {
+async fn visionos_visitor_data(state: &AppState) -> Result<String, ApiError> {
     let mut cached = state.visitor.lock().await;
     if let Some(entry) = cached.as_ref() {
         if entry.at.elapsed() < VISIONOS_VISITOR_TTL && !entry.value.is_empty() {
@@ -3734,20 +4116,17 @@ async fn visionos_visitor_data(state: &AppState) -> Result<String, String> {
         .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .send()
         .await
-        .map_err(|err| format!("No se pudo obtener visitorData de YouTube: {err}"))?;
+        .map_err(ApiError::bad_gateway)?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!(
-            "YouTube rechazó la consola web ({})",
-            status.as_u16()
+        return Err(ApiError::from_upstream_status(
+            status,
+            response.headers(),
+            upstream_context(false),
         ));
     }
-    let html = response
-        .text()
-        .await
-        .map_err(|err| format!("No se pudo leer la consola web de YouTube: {err}"))?;
-    let value = parse_youtube_visitor_data(&html)
-        .ok_or_else(|| "YouTube no incluyó visitorData en la consola web".to_string())?;
+    let html = response.text().await.map_err(ApiError::bad_gateway)?;
+    let value = parse_youtube_visitor_data(&html).ok_or_else(ApiError::upstream_unavailable)?;
     *cached = Some(CachedVisitor {
         value: value.clone(),
         at: Instant::now(),
@@ -3784,7 +4163,19 @@ fn valid_visionos_audio_url(raw: &str) -> Option<reqwest::Url> {
         return None;
     }
     let host = url.host_str()?.to_ascii_lowercase();
-    (host == "googlevideo.com" || host.ends_with(".googlevideo.com")).then_some(url)
+    // Only media CDN hosts and the media endpoint, never a generic Google URL.
+    // The shared HTTP client does not follow redirects.
+    (host.ends_with(".googlevideo.com")
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        && (url.path() == "/videoplayback" || url.path().starts_with("/videoplayback/")))
+    .then_some(url)
 }
 
 fn parse_u64ish(value: Option<&Value>) -> Option<u64> {
@@ -3812,28 +4203,27 @@ fn parse_visionos_audio_format(
     player: &Value,
     wanted_itag: Option<u32>,
     now: u64,
-) -> Result<VisionosAudioFormat, String> {
+) -> Result<VisionosAudioFormat, ApiError> {
     let status = player
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
         .unwrap_or("");
     if status != "OK" {
-        let reason = player
-            .pointer("/playabilityStatus/reason")
-            .and_then(Value::as_str)
-            .unwrap_or("sin detalle");
-        return Err(format!(
-            "VISIONOS no pudo reproducir el video ({status}: {reason})"
-        ));
+        return Err(if status == "LOGIN_REQUIRED" {
+            ApiError::auth_unavailable()
+        } else {
+            ApiError::upstream_unavailable()
+        });
     }
     let formats = player
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array)
-        .ok_or_else(|| "VISIONOS no devolvió formatos adaptativos".to_string())?;
+        .ok_or_else(ApiError::upstream_unavailable)?;
     let expires_in = visionos_expires_in_seconds(player);
     let fallback_duration_ms = parse_u64ish(player.pointer("/videoDetails/lengthSeconds"))
         .and_then(|seconds| seconds.checked_mul(1000));
     let mut candidates: Vec<VisionosAudioFormat> = Vec::new();
+    let mut matching_expired = false;
     for format in formats {
         if format
             .get("drmTrackType")
@@ -3881,6 +4271,7 @@ fn parse_visionos_audio_format(
             .unwrap_or_else(|| now.saturating_add(1800))
             .min(now.saturating_add(6 * 3600));
         if expires_unix <= now.saturating_add(30) {
+            matching_expired |= wanted_itag.is_none_or(|wanted| itag == wanted);
             continue;
         }
         candidates.push(VisionosAudioFormat {
@@ -3895,14 +4286,24 @@ fn parse_visionos_audio_format(
         });
     }
     if candidates.is_empty() {
-        return Err("VISIONOS no ofreció audio no-DRM con URL permitida".to_string());
+        return Err(if matching_expired {
+            ApiError::stale_stream()
+        } else {
+            ApiError::upstream_unavailable()
+        });
     }
     if let Some(wanted) = wanted_itag {
         return candidates
             .iter()
             .find(|candidate| candidate.itag == wanted)
             .cloned()
-            .ok_or_else(|| format!("VISIONOS no ofreció el formato de audio {wanted}"));
+            .ok_or_else(|| {
+                if matching_expired {
+                    ApiError::stale_stream()
+                } else {
+                    ApiError::upstream_unavailable()
+                }
+            });
     }
     for preferred in [PREFERRED_AUDIO_ITAG, FALLBACK_AUDIO_ITAG] {
         if let Some(found) = candidates
@@ -3923,7 +4324,7 @@ fn parse_visionos_audio_format(
                 .max_by_key(|candidate| candidate.bitrate.unwrap_or(0))
                 .cloned()
         })
-        .ok_or_else(|| "No había formatos de audio utilizables".to_string())
+        .ok_or_else(ApiError::upstream_unavailable)
 }
 
 fn visionos_player_request_body(remote_id: &str, visitor_data: &str) -> Value {
@@ -3948,63 +4349,72 @@ fn visionos_player_request_body(remote_id: &str, visitor_data: &str) -> Value {
     })
 }
 
-async fn fetch_visionos_player(state: &AppState, remote_id: &str) -> Result<Value, String> {
-    let visitor = visionos_visitor_data(state).await?;
-    let response = state
-        .http
-        .post(VISIONOS_PLAYER_URL)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::USER_AGENT, VISIONOS_USER_AGENT)
-        .header("X-YouTube-Client-Name", VISIONOS_CLIENT_HEADER_NAME)
-        .header("X-YouTube-Client-Version", VISIONOS_CLIENT_HEADER_VERSION)
-        .header("X-Goog-Visitor-Id", &visitor)
-        .json(&visionos_player_request_body(remote_id, &visitor))
-        .send()
-        .await
-        .map_err(|err| format!("No se pudo consultar el player VISIONOS: {err}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        if matches!(
-            status,
-            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) {
-            let mut cached = state.visitor.lock().await;
-            if cached.as_ref().is_some_and(|entry| entry.value == visitor) {
-                *cached = None;
+async fn fetch_visionos_player(state: &AppState, remote_id: &str) -> Result<Value, ApiError> {
+    for attempt in 0..2 {
+        let visitor = visionos_visitor_data(state).await?;
+        let response = state
+            .http
+            .post(VISIONOS_PLAYER_URL)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::USER_AGENT, VISIONOS_USER_AGENT)
+            .header("X-YouTube-Client-Name", VISIONOS_CLIENT_HEADER_NAME)
+            .header("X-YouTube-Client-Version", VISIONOS_CLIENT_HEADER_VERSION)
+            .header("X-Goog-Visitor-Id", &visitor)
+            .json(&visionos_player_request_body(remote_id, &visitor))
+            .send()
+            .await
+            .map_err(ApiError::bad_gateway)?;
+        let status = response.status();
+        if !status.is_success() {
+            if matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                let mut cached = state.visitor.lock().await;
+                if cached.as_ref().is_some_and(|entry| entry.value == visitor) {
+                    *cached = None;
+                }
+                if attempt == 0 {
+                    // Only a one-shot renewal of the anonymous visitor token.
+                    continue;
+                }
             }
+            return Err(ApiError::from_upstream_status(
+                status,
+                response.headers(),
+                upstream_context(false),
+            ));
         }
-        return Err(format!("YouTube player respondió {}", status.as_u16()));
+        return response
+            .json::<Value>()
+            .await
+            .map_err(ApiError::bad_gateway);
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|err| format!("El player VISIONOS devolvió JSON inválido: {err}"))
+    Err(ApiError::upstream_unavailable())
 }
 
 async fn resolve_via_visionos(
     state: &AppState,
     remote_id: &str,
     wanted_itag: Option<u32>,
-) -> Result<(UpstreamStream, AudioMeta), String> {
+) -> Result<(UpstreamStream, AudioMeta), ApiError> {
     let started = Instant::now();
     let player = tokio::time::timeout(
         VISIONOS_PLAYER_TIMEOUT,
         fetch_visionos_player(state, remote_id),
     )
     .await
-    .map_err(|_| "VISIONOS agotó el tiempo resolviendo el audio".to_string())??;
+    .map_err(ApiError::bad_gateway)??;
     let format = parse_visionos_audio_format(&player, wanted_itag, now_unix())?;
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), VISIONOS_USER_AGENT.to_string());
     let total_len = if format.total_len > 0 {
         format.total_len
     } else {
-        probe_stream_total(&state.http, &format.url, &headers)
-            .await
-            .map_err(|err| format!("VISIONOS devolvió audio sin tamaño: {err}"))?
+        probe_stream_total(&state.http, &format.url, &headers).await?
     };
     if total_len == 0 {
-        return Err("VISIONOS devolvió un stream sin tamaño conocido".to_string());
+        return Err(ApiError::upstream_unavailable());
     }
     eprintln!(
         "audio[{remote_id}]: VISIONOS resolved in {} ms (itag={}, total={} bytes)",
@@ -4035,16 +4445,15 @@ async fn resolve_primary_with_fallback(
     state: &AppState,
     remote_id: &str,
     wanted_itag: Option<u32>,
-) -> Result<(UpstreamStream, AudioMeta), String> {
+) -> Result<(UpstreamStream, AudioMeta), ApiError> {
     match resolve_via_visionos(state, remote_id, wanted_itag).await {
         Ok(result) => Ok(result),
+        Err(error) if error.code == api_error::ApiErrorCode::RateLimited => Err(error),
         Err(visionos_error) => {
             eprintln!("audio[{remote_id}]: VISIONOS falló ({visionos_error}); probando RustyPipe");
             resolve_via_rustypipe(state, remote_id, wanted_itag)
                 .await
-                .map_err(|rustypipe_error| {
-                    format!("VISIONOS: {visionos_error}; RustyPipe: {rustypipe_error}")
-                })
+                .map_err(|rustypipe_error| visionos_error.prefer_specific(rustypipe_error))
         }
     }
 }
@@ -4053,37 +4462,49 @@ async fn fetch_ios_player(
     rp: &RustyPipe,
     remote_id: &str,
     has_session: bool,
-) -> Result<VideoPlayer, rustypipe::error::Error> {
+) -> Result<VideoPlayer, ApiError> {
     let clients = [ClientType::Ios];
-    if has_session {
+    let account_failure = if has_session {
         let query = rp.query().authenticated();
-        if let Ok(player) = query.player_from_clients(remote_id, &clients).await {
-            return Ok(player);
+        match query.player_from_clients(remote_id, &clients).await {
+            Ok(player) => return Ok(player),
+            Err(error) => Some(account_error(error)),
         }
+    } else {
+        None
+    };
+    if let Some(error) = account_failure
+        .as_ref()
+        .filter(|err| err.code == api_error::ApiErrorCode::RateLimited)
+    {
+        return Err(error.clone());
     }
-    rp.query().player_from_clients(remote_id, &clients).await
+    rp.query()
+        .unauthenticated()
+        .player_from_clients(remote_id, &clients)
+        .await
+        .map_err(guest_error)
+        .map_err(|error| account_failure.map_or(error.clone(), |old| old.prefer_specific(error)))
 }
 
 async fn resolve_via_rustypipe(
     state: &AppState,
     remote_id: &str,
     wanted_itag: Option<u32>,
-) -> Result<(UpstreamStream, AudioMeta), String> {
-    let player = fetch_ios_player(&state.rp, remote_id, state.has_session())
-        .await
-        .map_err(|e| e.to_string())?;
+) -> Result<(UpstreamStream, AudioMeta), ApiError> {
+    let player = fetch_ios_player(&state.rp, remote_id, state.has_session()).await?;
 
     let candidates: Vec<_> = player
         .audio_streams
         .iter()
-        .filter(|s| s.drm_track_type.is_none() && !s.url.is_empty() && url_scheme_ok(&s.url))
+        .filter(|s| s.drm_track_type.is_none() && valid_visionos_audio_url(&s.url).is_some())
         .collect();
     let stream = if let Some(itag) = wanted_itag {
         candidates
             .iter()
             .copied()
             .find(|s| s.itag == itag)
-            .ok_or_else(|| format!("RustyPipe no ofreció el formato de audio {itag}"))?
+            .ok_or_else(ApiError::upstream_unavailable)?
     } else {
         [PREFERRED_AUDIO_ITAG, FALLBACK_AUDIO_ITAG]
             .into_iter()
@@ -4096,7 +4517,7 @@ async fn resolve_via_rustypipe(
                     .max_by_key(|s| s.bitrate)
             })
             .or_else(|| candidates.iter().copied().max_by_key(|s| s.bitrate))
-            .ok_or_else(|| "No playable non-DRM audio streams found".to_string())?
+            .ok_or_else(ApiError::upstream_unavailable)?
     };
 
     let query = state.rp.query();
@@ -4113,22 +4534,22 @@ async fn resolve_via_rustypipe(
         .filter(|s| !s.is_empty())
         .unwrap_or("audio/mp4")
         .to_string();
-    let mut total_len = stream.size;
-    if total_len == 0 {
-        total_len = probe_stream_total(&state.http, &stream.url, &headers)
-            .await
-            .unwrap_or(0);
-    }
-    if total_len == 0 {
-        return Err("RustyPipe devolvió un stream sin tamaño conocido".into());
-    }
     let now = now_unix();
     let valid_until = player.valid_until.unix_timestamp();
-    let expires_unix = if valid_until > now as i64 {
-        (valid_until as u64).min(now + 6 * 3600)
-    } else {
-        now + 1800
-    };
+    let expires_unix = parse_expire_param(&stream.url)
+        .unwrap_or(u64::MAX)
+        .min(u64::try_from(valid_until).unwrap_or(0))
+        .min(now.saturating_add(6 * 3600));
+    if expires_unix <= now.saturating_add(30) {
+        return Err(ApiError::stale_stream());
+    }
+    let mut total_len = stream.size;
+    if total_len == 0 {
+        total_len = probe_stream_total(&state.http, &stream.url, &headers).await?;
+    }
+    if total_len == 0 {
+        return Err(ApiError::upstream_unavailable());
+    }
     Ok((
         UpstreamStream {
             url: stream.url.clone(),
@@ -4152,8 +4573,11 @@ async fn probe_stream_total(
     http: &reqwest::Client,
     url: &str,
     headers: &HashMap<String, String>,
-) -> Result<u64, String> {
-    let mut request = http.get(url).header(header::RANGE, "bytes=0-0");
+) -> Result<u64, ApiError> {
+    let mut request = http
+        .get(url)
+        .header(header::RANGE, "bytes=0-0")
+        .header(header::ACCEPT_ENCODING, "identity");
     for (name, value) in headers {
         if let (Ok(name), Ok(value)) = (
             reqwest::header::HeaderName::from_bytes(name.as_bytes()),
@@ -4165,24 +4589,49 @@ async fn probe_stream_total(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("No se pudo consultar el tamaño del stream: {e}"))?;
-    if !response.status().is_success() && response.status() != StatusCode::PARTIAL_CONTENT {
-        return Err(format!(
-            "El upstream rechazó la sonda de tamaño ({})",
-            response.status().as_u16()
+        .map_err(|_| ApiError::upstream_unavailable())?;
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(ApiError::from_upstream_status(
+            response.status(),
+            response.headers(),
+            api_error::UpstreamContext::SignedStream,
         ));
+    }
+    if response
+        .headers()
+        .get_all(header::CONTENT_RANGE)
+        .iter()
+        .count()
+        != 1
+        || response
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| {
+                !value
+                    .to_str()
+                    .is_ok_and(|raw| raw.trim().eq_ignore_ascii_case("identity"))
+            })
+    {
+        return Err(ApiError::upstream_unavailable());
     }
     let content_range = response
         .headers()
         .get(header::CONTENT_RANGE)
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| "El upstream no devolvió Content-Range".to_string())?;
-    content_range
-        .rsplit('/')
-        .next()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| "Content-Range sin tamaño total válido".to_string())
+        .ok_or_else(ApiError::upstream_unavailable)?;
+    let (start, end, total) = upstream_content_range(content_range)
+        .filter(|(start, end, _)| *start == 0 && *end == 0)
+        .ok_or_else(ApiError::upstream_unavailable)?;
+    debug_assert_eq!((start, end), (0, 0));
+    if response.content_length().is_some_and(|length| length != 1) {
+        return Err(ApiError::upstream_unavailable());
+    }
+    // Drain one-byte probes so HTTP/1.1 connections can be reused.
+    read_bounded_upstream_body(response, 1)
+        .await
+        .map_err(|err| err.api)?;
+    Ok(total)
 }
 
 fn header_map_from_ytdlp(meta: &Value) -> HashMap<String, String> {
@@ -4190,7 +4639,12 @@ fn header_map_from_ytdlp(meta: &Value) -> HashMap<String, String> {
     if let Some(obj) = meta.get("http_headers").and_then(Value::as_object) {
         for (key, value) in obj {
             if let Some(val) = value.as_str() {
-                if !key.trim().is_empty() && key.len() < 128 && val.len() < 1024 {
+                if matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "user-agent" | "accept" | "accept-language" | "referer" | "origin"
+                ) && val.len() < 1024
+                    && header::HeaderValue::from_str(val).is_ok()
+                {
                     headers.insert(key.clone(), val.to_string());
                 }
             }
@@ -4240,10 +4694,13 @@ async fn resolve_via_yt_dlp(
     remote_id: &str,
     wanted_itag: u32,
     announced_mime: Option<&str>,
-) -> Result<(UpstreamStream, AudioMeta), String> {
+) -> Result<(UpstreamStream, AudioMeta), ApiError> {
     let format_sel = ytdlp_format_selector(wanted_itag, announced_mime);
     let mut cmd = tokio::process::Command::new(yt_dlp_bin);
+    cmd.kill_on_drop(true);
     cmd.args([
+        "--ignore-config",
+        "--skip-download",
         "--extractor-args",
         "youtube:player_client=visionos",
         "--no-playlist",
@@ -4262,23 +4719,23 @@ async fn resolve_via_yt_dlp(
 
     let output = tokio::time::timeout(YTDLP_RESOLVE_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| "yt-dlp agotó el tiempo resolviendo la URL".to_string())?
-        .map_err(|e| format!("Failed executing yt-dlp: {e}"))?;
+        .map_err(|_| ApiError::upstream_unavailable())?
+        .map_err(|_| ApiError::upstream_unavailable())?;
     if !output.status.success() {
-        return Err(format!("yt-dlp exited with {}", output.status));
+        return Err(ApiError::upstream_unavailable());
     }
-    let meta: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("yt-dlp returned invalid JSON: {e}"))?;
+    let meta: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| ApiError::upstream_unavailable())?;
     let url = meta
         .get("url")
         .and_then(Value::as_str)
         .filter(|u| valid_visionos_audio_url(u).is_some())
-        .ok_or_else(|| "yt-dlp output had no direct stream URL".to_string())?
+        .ok_or_else(ApiError::upstream_unavailable)?
         .to_string();
     let headers = header_map_from_ytdlp(&meta);
-    let format_itag = ytdlp_format_itag(&meta)?;
+    let format_itag = ytdlp_format_itag(&meta).map_err(|_| ApiError::upstream_unavailable())?;
     let mime = ytdlp_audio_mime(&meta)
-        .ok_or_else(|| "yt-dlp output had an unsupported audio extension".to_string())?
+        .ok_or_else(ApiError::upstream_unavailable)?
         .to_string();
     let bitrate = meta
         .get("abr")
@@ -4303,17 +4760,18 @@ async fn resolve_via_yt_dlp(
     let total_len = if meta_len > 0 {
         meta_len
     } else {
-        probe_stream_total(&state.http, &url, &headers)
-            .await
-            .unwrap_or(0)
+        probe_stream_total(&state.http, &url, &headers).await?
     };
     if total_len == 0 {
-        return Err("yt-dlp devolvió un stream sin tamaño conocido".into());
+        return Err(ApiError::upstream_unavailable());
     }
     let now = now_unix();
     let expires_unix = parse_expire_param(&url)
         .map(|expire| expire.min(now + 6 * 3600))
         .unwrap_or(now + 1800);
+    if expires_unix <= now.saturating_add(30) {
+        return Err(ApiError::stale_stream());
+    }
     Ok((
         UpstreamStream {
             url,
@@ -4337,6 +4795,7 @@ async fn resolve_via_yt_dlp(
 struct UpstreamRangeError {
     message: String,
     refresh: bool,
+    api: ApiError,
 }
 
 impl std::fmt::Display for UpstreamRangeError {
@@ -4384,12 +4843,14 @@ async fn read_bounded_upstream_body(
     let capacity = usize::try_from(expected).map_err(|_| UpstreamRangeError {
         message: "tamaño de respuesta upstream inválido".to_string(),
         refresh: true,
+        api: ApiError::upstream_unavailable(),
     })?;
     let mut bytes = Vec::with_capacity(capacity);
     loop {
         let next = response.chunk().await.map_err(|_| UpstreamRangeError {
             message: "lectura incompleta del rango upstream".to_string(),
             refresh: true,
+            api: ApiError::upstream_unavailable(),
         })?;
         let Some(chunk) = next else {
             break;
@@ -4398,6 +4859,7 @@ async fn read_bounded_upstream_body(
             return Err(UpstreamRangeError {
                 message: "la respuesta upstream excede el rango solicitado".to_string(),
                 refresh: true,
+                api: ApiError::upstream_unavailable(),
             });
         }
         bytes.extend_from_slice(&chunk);
@@ -4409,6 +4871,7 @@ async fn read_bounded_upstream_body(
                 bytes.len()
             ),
             refresh: true,
+            api: ApiError::upstream_unavailable(),
         });
     }
     Ok(bytes)
@@ -4420,9 +4883,19 @@ async fn fetch_upstream_range(
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, UpstreamRangeError> {
-    let expected = end.saturating_sub(start).saturating_add(1);
+    if start > end || end >= source.total_len {
+        return Err(UpstreamRangeError {
+            message: "invalid upstream audio chunk bounds".into(),
+            refresh: false,
+            api: ApiError::upstream_unavailable(),
+        });
+    }
+    let expected = end - start + 1;
     let ranged = format!("bytes={start}-{end}");
-    let mut request = http.get(&source.url).header(header::RANGE, ranged.as_str());
+    let mut request = http
+        .get(&source.url)
+        .header(header::RANGE, ranged.as_str())
+        .header(header::ACCEPT_ENCODING, "identity");
     for (name, value) in &source.headers {
         if let (Ok(name), Ok(value)) = (
             reqwest::header::HeaderName::from_bytes(name.as_bytes()),
@@ -4438,27 +4911,56 @@ async fn fetch_upstream_range(
             "error de transporte leyendo el rango upstream".to_string()
         },
         refresh: false,
+        api: ApiError::upstream_unavailable(),
     })?;
     let status = response.status();
-    if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+    if !status.is_success() {
+        let refresh = matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::GONE
+                | StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        let api = if refresh {
+            ApiError::stale_stream()
+        } else {
+            ApiError::from_upstream_status(
+                status,
+                response.headers(),
+                api_error::UpstreamContext::SignedStream,
+            )
+        };
         return Err(UpstreamRangeError {
             message: format!(
                 "upstream respondió {} al rango {start}-{end}",
                 status.as_u16()
             ),
-            refresh: matches!(
-                status,
-                StatusCode::UNAUTHORIZED
-                    | StatusCode::FORBIDDEN
-                    | StatusCode::GONE
-                    | StatusCode::RANGE_NOT_SATISFIABLE
-            ),
+            refresh,
+            api,
         });
     }
     if !upstream_mime_matches(response.headers(), &source.mime) {
         return Err(UpstreamRangeError {
             message: "upstream cambió el Content-Type del audio".to_string(),
             refresh: true,
+            api: ApiError::upstream_unavailable(),
+        });
+    }
+    if response
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            !value
+                .to_str()
+                .is_ok_and(|raw| raw.trim().eq_ignore_ascii_case("identity"))
+        })
+    {
+        return Err(UpstreamRangeError {
+            message: "upstream returned an encoded byte range".into(),
+            refresh: false,
+            api: ApiError::upstream_unavailable(),
         });
     }
     if status == StatusCode::OK {
@@ -4469,6 +4971,7 @@ async fn fetch_upstream_range(
                     source.total_len
                 ),
                 refresh: false,
+                api: ApiError::upstream_unavailable(),
             });
         }
         let body = read_bounded_upstream_body(response, source.total_len).await?;
@@ -4482,6 +4985,7 @@ async fn fetch_upstream_range(
                 status.as_u16()
             ),
             refresh: false,
+            api: ApiError::upstream_unavailable(),
         });
     }
     let content_range = response
@@ -4491,11 +4995,43 @@ async fn fetch_upstream_range(
         .ok_or_else(|| UpstreamRangeError {
             message: "upstream 206 no devolvió Content-Range".to_string(),
             refresh: true,
+            api: ApiError::upstream_unavailable(),
         })?;
+    if response
+        .headers()
+        .get_all(header::CONTENT_RANGE)
+        .iter()
+        .count()
+        != 1
+    {
+        return Err(UpstreamRangeError {
+            message: "upstream returned multiple Content-Range values".into(),
+            refresh: true,
+            api: ApiError::upstream_unavailable(),
+        });
+    }
     if upstream_content_range(content_range) != Some((start, end, source.total_len)) {
         return Err(UpstreamRangeError {
-            message: format!("Content-Range inesperado: {}", content_range.trim()),
+            message: "Content-Range inesperado".into(),
             refresh: true,
+            api: ApiError::upstream_unavailable(),
+        });
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length != expected)
+    {
+        return Err(UpstreamRangeError {
+            message: "Content-Length no coincide con Content-Range".into(),
+            refresh: true,
+            api: ApiError::upstream_unavailable(),
+        });
+    }
+    if expected > AUDIO_CHUNK_BYTES {
+        return Err(UpstreamRangeError {
+            message: "upstream range exceeds the chunk budget".into(),
+            refresh: false,
+            api: ApiError::upstream_unavailable(),
         });
     }
     read_bounded_upstream_body(response, expected).await
@@ -4506,24 +5042,42 @@ async fn fetch_primary_range(
     state: &Arc<AppState>,
     start: u64,
     end: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ApiError> {
     let (source, _) = track.ensure_primary(state).await?;
     match fetch_upstream_range(&state.http, &source, start, end).await {
         Ok(bytes) => Ok(bytes),
         Err(err) if err.refresh => {
             if track.has_ready_secondary().await {
-                return Err(err.to_string());
+                if let Some(current) = track.primary.write().await.as_mut() {
+                    if current.url == source.url {
+                        current.expires_unix = 0;
+                    }
+                }
+                return Err(err.api);
             }
             eprintln!(
                 "audio[{}]: refreshing primary audio URL after {}",
                 track.remote_id, err.message
             );
-            let refreshed = track.refresh_primary(state, &source.url).await?;
-            fetch_upstream_range(&state.http, &refreshed, start, end)
+            let refreshed = track
+                .refresh_primary(state, &source.url)
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|refresh_err| err.api.prefer_specific(refresh_err))?;
+            match fetch_upstream_range(&state.http, &refreshed, start, end).await {
+                Ok(bytes) => Ok(bytes),
+                Err(err) => {
+                    if err.refresh {
+                        if let Some(current) = track.primary.write().await.as_mut() {
+                            if current.url == refreshed.url {
+                                current.expires_unix = 0;
+                            }
+                        }
+                    }
+                    Err(err.api)
+                }
+            }
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(err.api),
     }
 }
 
@@ -4532,7 +5086,7 @@ async fn fetch_secondary_range(
     state: &Arc<AppState>,
     start: u64,
     end: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ApiError> {
     let source = track.ensure_secondary(state).await?;
     match fetch_upstream_range(&state.http, &source, start, end).await {
         Ok(bytes) => Ok(bytes),
@@ -4541,12 +5095,25 @@ async fn fetch_secondary_range(
                 "audio[{}]: refreshing yt-dlp URL after {}",
                 track.remote_id, err.message
             );
-            let refreshed = track.refresh_secondary(state, &source.url).await?;
-            fetch_upstream_range(&state.http, &refreshed, start, end)
+            let refreshed = track
+                .refresh_secondary(state, &source.url)
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|refresh_err| err.api.prefer_specific(refresh_err))?;
+            match fetch_upstream_range(&state.http, &refreshed, start, end).await {
+                Ok(bytes) => Ok(bytes),
+                Err(err) => {
+                    if err.refresh {
+                        if let Some(current) = track.secondary.write().await.as_mut() {
+                            if current.url == refreshed.url {
+                                current.expires_unix = 0;
+                            }
+                        }
+                    }
+                    Err(err.api)
+                }
+            }
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(err.api),
     }
 }
 
@@ -4555,7 +5122,7 @@ async fn fetch_audio_chunk(
     state: &Arc<AppState>,
     pos: u64,
     end: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ApiError> {
     let desired_end = end.min(pos.saturating_add(AUDIO_CHUNK_BYTES - 1));
     if track.prefer_secondary.load(Ordering::Acquire) {
         return fetch_secondary_range(track, state, pos, desired_end).await;
@@ -4563,7 +5130,7 @@ async fn fetch_audio_chunk(
     match fetch_primary_range(track, state, pos, desired_end).await {
         Ok(bytes) => Ok(bytes),
         Err(primary_err) => {
-            if state.yt_dlp_bin.is_none() {
+            if state.yt_dlp_bin.is_none() || primary_err.status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(primary_err);
             }
             eprintln!(
@@ -4572,7 +5139,7 @@ async fn fetch_audio_chunk(
             );
             let bytes = fetch_secondary_range(track, state, pos, desired_end)
                 .await
-                .map_err(|secondary_err| format!("{primary_err}; yt-dlp: {secondary_err}"))?;
+                .map_err(|secondary_err| primary_err.prefer_specific(secondary_err))?;
             track.prefer_secondary.store(true, Ordering::Release);
             Ok(bytes)
         }
@@ -4599,7 +5166,7 @@ async fn next_audio_chunk(
     state: &Arc<AppState>,
     pos: u64,
     end: u64,
-) -> Result<Option<(Bytes, u64)>, std::io::Error> {
+) -> Result<Option<(Bytes, u64)>, ApiError> {
     loop {
         if let Some(hit) = cached_audio_chunk(track, pos, end).await {
             return Ok(Some(hit));
@@ -4612,11 +5179,9 @@ async fn next_audio_chunk(
             }
             let cached_len = track.cache.lock().await.bytes.len() as u64;
             if pos == cached_len && cached_len < AUDIO_PREFIX_CACHE_BYTES as u64 {
-                let data = fetch_audio_chunk(track, state, pos, end)
-                    .await
-                    .map_err(std::io::Error::other)?;
+                let data = fetch_audio_chunk(track, state, pos, end).await?;
                 if data.is_empty() {
-                    return Err(std::io::Error::other("upstream devolvió un rango vacío"));
+                    return Err(ApiError::upstream_unavailable());
                 }
                 let next_pos = pos.saturating_add(data.len() as u64);
                 if cached_len.saturating_add(data.len() as u64) <= AUDIO_PREFIX_CACHE_BYTES as u64 {
@@ -4626,15 +5191,65 @@ async fn next_audio_chunk(
             }
             continue;
         }
-        let data = fetch_audio_chunk(track, state, pos, end)
-            .await
-            .map_err(std::io::Error::other)?;
+        let data = fetch_audio_chunk(track, state, pos, end).await?;
         if data.is_empty() {
-            return Err(std::io::Error::other("upstream devolvió un rango vacío"));
+            return Err(ApiError::upstream_unavailable());
         }
         let next_pos = pos.saturating_add(data.len() as u64);
         return Ok(Some((Bytes::from(data), next_pos)));
     }
+}
+
+async fn resolve_track_meta(
+    track: &Arc<ProxyTrack>,
+    state: &Arc<AppState>,
+    force_refresh: bool,
+) -> Result<AudioMeta, ApiError> {
+    // Snapshot the old URL without retaining the RwLock across resolution.
+    // A concurrent successful refresh is reused by the per-source resolve lock.
+    let prefer_secondary = track.prefer_secondary.load(Ordering::Acquire);
+    let primary = async {
+        if force_refresh {
+            let stale = track
+                .primary
+                .read()
+                .await
+                .as_ref()
+                .map(|source| source.url.clone());
+            if let Some(stale) = stale {
+                track.refresh_primary(state, &stale).await?;
+                return Ok(());
+            }
+        }
+        track.ensure_primary(state).await.map(|_| ())
+    };
+    let secondary = async {
+        if force_refresh {
+            let stale = track
+                .secondary
+                .read()
+                .await
+                .as_ref()
+                .map(|source| source.url.clone());
+            if let Some(stale) = stale {
+                return track.refresh_secondary(state, &stale).await.map(|_| ());
+            }
+        }
+        track.ensure_secondary(state).await.map(|_| ())
+    };
+    if prefer_secondary {
+        secondary.await?;
+    } else if let Err(primary_err) = primary.await {
+        if state.yt_dlp_bin.is_none() || primary_err.status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(primary_err);
+        }
+        secondary
+            .await
+            .map_err(|secondary_err| primary_err.prefer_specific(secondary_err))?;
+        track.prefer_secondary.store(true, Ordering::Release);
+    }
+    let meta = track.meta.read().await.clone();
+    meta.ok_or_else(ApiError::upstream_unavailable)
 }
 
 async fn resolve_stream(
@@ -4642,7 +5257,7 @@ async fn resolve_stream(
     headers: HeaderMap,
     Json(req): Json<ResolveRequest>,
 ) -> Result<Json<ResolvedStream>, ApiError> {
-    check_auth(&state, &headers)?;
+    let (scope, token) = resolve_caller(&state, &headers)?;
     let remote_id = sanitize_remote_id(&req.remote_id)
         .ok_or_else(|| ApiError::bad_request("Invalid remoteId"))?;
     let prefer_low = req
@@ -4652,35 +5267,19 @@ async fn resolve_stream(
 
     let filename = media_filename(remote_id, prefer_low);
     let cached_path = state.cache_dir.join("media").join(&filename);
-    if tokio::fs::metadata(&cached_path)
-        .await
-        .is_ok_and(|m| m.is_file() && m.len() > 0)
+    if scope == caller_auth::AccessScope::Manage
+        && tokio::fs::metadata(&cached_path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
     {
-        return Ok(Json(local_media_stream(&state, &filename, prefer_low)));
+        return Ok(Json(local_media_stream(
+            &state, &filename, prefer_low, &token,
+        )));
     }
 
     let track = audio_track_for(&state, remote_id);
     let resolved_at = Instant::now();
-    let meta =
-        match track.ensure_primary(&state).await {
-            Ok((_, meta)) => meta,
-            Err(primary_err) => {
-                eprintln!(
-                "resolve[{remote_id}]: primary failed ({primary_err}); resolving yt-dlp metadata"
-            );
-                track
-                    .ensure_secondary(&state)
-                    .await
-                    .map_err(|secondary_err| {
-                        ApiError::bad_gateway(format!(
-                            "Resolución primaria: {primary_err}; yt-dlp: {secondary_err}"
-                        ))
-                    })?;
-                track.meta.read().await.clone().ok_or_else(|| {
-                    ApiError::bad_gateway("No se pudo obtener metadatos del audio")
-                })?
-            }
-        };
+    let meta = resolve_track_meta(&track, &state, req.force_refresh).await?;
     eprintln!(
         "resolve[{remote_id}]: local proxy ready in {} ms (total={} bytes, mime={}, bitrate={:?})",
         resolved_at.elapsed().as_millis(),
@@ -4688,7 +5287,7 @@ async fn resolve_stream(
         meta.mime,
         meta.bitrate
     );
-    Ok(Json(local_audio_stream(&state, remote_id, &meta)))
+    Ok(Json(local_audio_stream(&state, remote_id, &meta, &token)))
 }
 
 fn parse_byte_range(raw: &str, total: u64) -> Result<(u64, u64), ()> {
@@ -4816,21 +5415,32 @@ fn artwork_memory_get(state: &AppState, id: &str) -> Option<CachedArtwork> {
         cache.remove(id);
         return None;
     }
-    cache.get(id).cloned()
+    cache.get_mut(id).map(|entry| {
+        entry.last_used = Instant::now();
+        entry.clone()
+    })
 }
 
 fn artwork_memory_put(state: &AppState, id: &str, entry: CachedArtwork) {
     let mut cache = state.artwork_memory.lock().unwrap();
     let now = Instant::now();
     cache.retain(|_, cached| now.duration_since(cached.at) <= ARTWORK_CACHE_TTL);
-    if cache.len() >= ARTWORK_MEMORY_CAP && !cache.contains_key(id) {
-        if let Some(victim) = cache
+    cache.remove(id);
+    if entry.bytes.len() > ARTWORK_MEMORY_BYTES {
+        return;
+    }
+    let mut retained_bytes: usize = cache.values().map(|cached| cached.bytes.len()).sum();
+    while cache.len() >= ARTWORK_MEMORY_CAP
+        || retained_bytes + entry.bytes.len() > ARTWORK_MEMORY_BYTES
+    {
+        let Some(victim) = cache
             .iter()
-            .min_by_key(|(_, cached)| cached.at)
+            .min_by_key(|(_, cached)| cached.last_used)
             .map(|(key, _)| key.clone())
-        {
-            cache.remove(&victim);
-        }
+        else {
+            break;
+        };
+        retained_bytes -= cache.remove(&victim).unwrap().bytes.len();
     }
     cache.insert(id.to_string(), entry);
 }
@@ -4858,6 +5468,7 @@ async fn artwork_disk_get(state: &AppState, id: &str) -> Option<CachedArtwork> {
         bytes: Bytes::from(bytes),
         mime,
         at: Instant::now(),
+        last_used: Instant::now(),
     })
 }
 
@@ -4906,10 +5517,11 @@ async fn fetch_artwork_upstream(
         .map_err(|_| ApiError::bad_gateway(format!("Artwork fetch timed out for {id}")))?
         .map_err(|_| ApiError::bad_gateway(format!("Artwork fetch failed for {id}")))?;
     if !response.status().is_success() {
-        return Err(ApiError::bad_gateway(format!(
-            "Artwork upstream responded {}",
-            response.status().as_u16()
-        )));
+        return Err(ApiError::from_upstream_status(
+            response.status(),
+            response.headers(),
+            upstream_context(false),
+        ));
     }
     if response
         .content_length()
@@ -4946,6 +5558,7 @@ async fn fetch_artwork_upstream(
         bytes: Bytes::from(bytes),
         mime,
         at: Instant::now(),
+        last_used: Instant::now(),
     })
 }
 
@@ -4973,14 +5586,7 @@ async fn serve_artwork(
     if let Some(entry) = artwork_memory_get(&state, &id) {
         return artwork_http_response(entry);
     }
-    let lock = state
-        .artwork_locks
-        .lock()
-        .unwrap()
-        .entry(id.clone())
-        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-        .clone();
-    let _guard = lock.lock().await;
+    let _guard = state.artwork_locks.lock(&id).await;
     if let Some(entry) = artwork_memory_get(&state, &id) {
         return artwork_http_response(entry);
     }
@@ -4998,6 +5604,7 @@ async fn serve_artwork(
                 entry = Some(fetched);
                 break;
             }
+            Err(error) if error.code == api_error::ApiErrorCode::RateLimited => return Err(error),
             Err(error) => last_error = Some(error),
         }
     }
@@ -5012,6 +5619,7 @@ async fn serve_artwork(
 
 async fn serve_audio(
     State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
     headers: HeaderMap,
     AxumPath(remote_id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
@@ -5019,28 +5627,13 @@ async fn serve_audio(
     let remote_id =
         sanitize_remote_id(&remote_id).ok_or_else(|| ApiError::bad_request("Invalid remoteId"))?;
     let track = audio_track_for(&state, remote_id);
-    let meta = match track.ensure_primary(&state).await {
-        Ok((_, meta)) => meta,
-        Err(primary_err) => {
-            track
-                .ensure_secondary(&state)
-                .await
-                .map_err(|secondary_err| {
-                    ApiError::bad_gateway(format!(
-                        "Resolución primaria: {primary_err}; yt-dlp: {secondary_err}"
-                    ))
-                })?;
-            track.meta.read().await.clone().ok_or_else(|| {
-                ApiError::bad_gateway("No se pudieron obtener metadatos del audio")
-            })?
-        }
-    };
+    let meta = resolve_track_meta(&track, &state, false).await?;
     let total = meta.total_len;
     if total == 0 {
         return Err(ApiError::bad_gateway("El audio remoto no tiene tamaño"));
     }
 
-    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let range_header = headers.get(header::RANGE).map(|v| v.to_str().unwrap_or(""));
     let (status, start, end) = match range_header {
         Some(raw) => match parse_byte_range(raw, total) {
             Ok((start, end)) => (StatusCode::PARTIAL_CONTENT, start, end),
@@ -5057,47 +5650,6 @@ async fn serve_audio(
     };
     let len = if total == 0 { 0 } else { end - start + 1 };
 
-    let cursor = RangeStreamCursor {
-        state: Arc::clone(&state),
-        track: Arc::clone(&track),
-        pos: start,
-        end,
-        done: false,
-        logged: false,
-        request_started: Instant::now(),
-    };
-    let body_stream = stream::unfold(cursor, |mut cursor| async move {
-        if cursor.done || cursor.pos > cursor.end {
-            return None;
-        }
-        let chunk_start = cursor.pos;
-        match next_audio_chunk(&cursor.track, &cursor.state, cursor.pos, cursor.end).await {
-            Ok(Some((bytes, next_pos))) => {
-                if !cursor.logged {
-                    cursor.logged = true;
-                    eprintln!(
-                        "audio[{}]: first audio chunk in {} ms (serving {}-{})",
-                        cursor.track.remote_id,
-                        cursor.request_started.elapsed().as_millis(),
-                        chunk_start,
-                        cursor.end
-                    );
-                }
-                cursor.pos = next_pos;
-                Some((Ok::<Bytes, std::io::Error>(bytes), cursor))
-            }
-            Ok(None) => None,
-            Err(err) => {
-                eprintln!(
-                    "audio[{}]: streaming range {chunk_start}-{} failed: {err}",
-                    cursor.track.remote_id, cursor.end
-                );
-                cursor.done = true;
-                Some((Err(err), cursor))
-            }
-        }
-    });
-
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, meta.mime)
@@ -5109,8 +5661,56 @@ async fn serve_audio(
             format!("bytes {start}-{end}/{total}"),
         );
     }
+    if method == axum::http::Method::HEAD {
+        return builder.body(Body::empty()).map_err(ApiError::bad_gateway);
+    }
+    let request_started = Instant::now();
+    // Obtain exactly one bounded chunk before committing headers: a signed URL
+    // failure or 429 can still be returned as a typed HTTP error. Subsequent
+    // errors necessarily terminate the response body rather than fabricate bytes.
+    let (first_bytes, next_pos) = next_audio_chunk(&track, &state, start, end)
+        .await?
+        .ok_or_else(ApiError::upstream_unavailable)?;
+    eprintln!(
+        "audio[{}]: first audio chunk in {} ms (serving {}-{})",
+        track.remote_id,
+        request_started.elapsed().as_millis(),
+        start,
+        end
+    );
+    let cursor = RangeStreamCursor {
+        state: Arc::clone(&state),
+        track: Arc::clone(&track),
+        pos: next_pos,
+        end,
+        done: false,
+    };
+    let body_stream = stream::unfold(cursor, |mut cursor| async move {
+        if cursor.done || cursor.pos > cursor.end {
+            return None;
+        }
+        let chunk_start = cursor.pos;
+        match next_audio_chunk(&cursor.track, &cursor.state, cursor.pos, cursor.end).await {
+            Ok(Some((bytes, next_pos))) => {
+                cursor.pos = next_pos;
+                Some((Ok::<Bytes, std::io::Error>(bytes), cursor))
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!(
+                    "audio[{}]: streaming range {chunk_start}-{} failed: {err}",
+                    cursor.track.remote_id, cursor.end
+                );
+                cursor.done = true;
+                Some((Err(std::io::Error::other(err)), cursor))
+            }
+        }
+    });
+
     builder
-        .body(Body::from_stream(body_stream))
+        .body(Body::from_stream(
+            stream::iter([Ok(first_bytes)]).chain(body_stream),
+        ))
         .map_err(ApiError::bad_gateway)
 }
 
@@ -5136,7 +5736,16 @@ fn resolve_cache_dir() -> PathBuf {
     {
         return PathBuf::from(dir).join("cache");
     }
-    exe_dir().join(".rustypipe-cache")
+    let legacy = exe_dir().join(".rustypipe-cache");
+    #[cfg(not(windows))]
+    if !legacy.exists() {
+        // A packaged system binary may live under a read-only directory.
+        // Existing standalone sessions stay in their original location.
+        if let Some(root) = default_plugins_root() {
+            return root.join(PLUGIN_ID).join("cache");
+        }
+    }
+    legacy
 }
 
 fn default_plugins_root() -> Option<PathBuf> {
@@ -5200,6 +5809,10 @@ fn generate_token() -> Result<String, String> {
     Ok(token)
 }
 
+fn generate_compatibility_token() -> Result<String, String> {
+    generate_token().map(|hex| format!("ytm_{hex}"))
+}
+
 fn read_sidecar_credential(path: &Path) -> Option<SidecarCredential> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > 16 * 1024 {
@@ -5228,14 +5841,24 @@ fn write_sidecar_credential(path: &Path, credential: &SidecarCredential) -> Resu
     }
     let payload = serde_json::to_vec(credential)
         .map_err(|e| format!("No se pudo serializar la credencial: {e}"))?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, &payload)
-        .map_err(|e| format!("No se pudo escribir {}: {e}", tmp.display()))?;
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), generate_token()?));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("Cannot create temporary credential: {e}"))?;
+    use std::io::Write;
+    if let Err(e) = file.write_all(&payload).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Cannot write temporary credential: {e}"));
+    }
+    drop(file);
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!(
@@ -5259,9 +5882,10 @@ fn load_or_create_credential(
         return Ok(token.to_string());
     }
     let path = sidecar_file(plugin_dir);
-    let token = read_sidecar_credential(&path)
-        .map(|record| record.token)
-        .unwrap_or(generate_token()?);
+    let token = match read_sidecar_credential(&path) {
+        Some(record) => record.token,
+        None => generate_token()?,
+    };
     let credential = SidecarCredential {
         plugin_id: PLUGIN_ID.to_string(),
         origin: origin.to_string(),
@@ -5273,13 +5897,36 @@ fn load_or_create_credential(
 
 fn bin_works(bin: impl AsRef<std::ffi::OsStr>) -> bool {
     let mut cmd = Command::new(bin);
-    cmd.arg("--version");
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     hide_console_std(&mut cmd);
-    cmd.output().is_ok_and(|o| o.status.success())
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn sibling_binary(name: &str) -> PathBuf {
+    exe_dir().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn detect_botguard() -> (Option<PathBuf>, bool) {
-    let sibling = exe_dir().join("rustypipe-botguard.exe");
+    let sibling = sibling_binary("rustypipe-botguard");
     if sibling.is_file() && bin_works(&sibling) {
         return (Some(sibling), true);
     }
@@ -5290,11 +5937,16 @@ fn detect_botguard() -> (Option<PathBuf>, bool) {
 }
 
 fn detect_yt_dlp() -> Option<PathBuf> {
-    let sibling = exe_dir().join("yt-dlp.exe");
+    if std::env::var_os("YTM_BRIDGE_DISABLE_YT_DLP").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let sibling = sibling_binary("yt-dlp");
     if sibling.is_file() && bin_works(&sibling) {
         return Some(sibling);
     }
-    if bin_works("yt-dlp") {
+    if std::env::var_os("YTM_BRIDGE_ALLOW_YT_DLP_PATH").is_some_and(|v| v == "1")
+        && bin_works("yt-dlp")
+    {
         return Some(PathBuf::from("yt-dlp"));
     }
     None
@@ -5315,7 +5967,7 @@ fn build_rustypipe() -> Result<(RustyPipe, bool, PathBuf), String> {
     }
 
     let rp = builder
-        .build()
+        .build_with_client(reqwest::Client::builder().pool_max_idle_per_host(8))
         .map_err(|e| format!("Failed initializing RustyPipe: {e}"))?;
     Ok((rp, botguard_available, cache_dir))
 }
@@ -5337,7 +5989,9 @@ USO:
   ciacco-ytm-bridge.exe --help         Muestra esta ayuda
 
 VARIABLES DE ENTORNO:
-  YTM_BRIDGE_BIND       host:puerto (por defecto 127.0.0.1:47910; :0 elige un puerto libre)
+  YTM_BRIDGE_BIND       127.0.0.1:puerto o [::1]:puerto (predeterminado 127.0.0.1:47910; :0 libre)
+  YTM_BRIDGE_DISABLE_YT_DLP  1 desactiva el respaldo opcional yt-dlp
+  YTM_BRIDGE_ALLOW_YT_DLP_PATH  1 permite buscar yt-dlp en PATH si no hay un binario vecino valido
   YTM_BRIDGE_TOKEN      Token Bearer explicito; si se define no se escribe en disco
   CIACCO_PLUGIN_TOKEN_DIR  Raiz de credenciales de plugins (por defecto %LOCALAPPDATA%\\ciacco\\plugins)
   CIACCO_PLUGIN_DATA_DIR  Directorio de datos del servicio; la cache va en <dir>\\cache
@@ -5508,18 +6162,27 @@ async fn main() {
         }
     }
 
-    let requested_bind: SocketAddr = std::env::var("YTM_BRIDGE_BIND")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "127.0.0.1:47910".into())
-        .parse()
-        .expect("Invalid YTM_BRIDGE_BIND socket address");
+    if let Err(err) = serve_bridge().await {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+
+async fn serve_bridge() -> Result<(), String> {
+    let requested_bind = parse_bind_address(
+        &std::env::var("YTM_BRIDGE_BIND")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "127.0.0.1:47910".into()),
+    )?;
 
     let listener = tokio::net::TcpListener::bind(requested_bind)
         .await
-        .expect("Failed binding HTTP bridge address");
-    let bind_addr = listener.local_addr().unwrap_or(requested_bind);
+        .map_err(|e| format!("Failed binding HTTP bridge address: {e}"))?;
+    let bind_addr = listener
+        .local_addr()
+        .map_err(|e| format!("Failed reading HTTP bridge address: {e}"))?;
     let plugin_dir = resolve_plugin_data_dir();
     let env_token = std::env::var("YTM_BRIDGE_TOKEN").ok();
     let explicit_token = env_token
@@ -5531,26 +6194,23 @@ async fn main() {
         env_token.as_deref(),
         &origin_for_addr(bind_addr),
     )
-    .expect("Failed initializing bearer credential");
-    let consumer = if bind_addr.is_ipv4() && bind_addr.ip().is_loopback() {
-        let token = credential::ensure_compatible(
+    .map_err(|e| format!("Failed initializing bearer credential: {e}"))?;
+    let consumer = Some(
+        credential::ensure_compatible(
             &compatibility_sidecar_path(),
             &origin_for_addr(bind_addr),
-            generate_token,
+            generate_compatibility_token,
         )
-        .expect("Failed initializing audio-matching compatibility credential");
-        Some(token)
-    } else {
-        panic!("{COMPATIBILITY_DISABLED}");
-    };
+        .map_err(|e| format!("Failed initializing audio-matching compatibility credential: {e}"))?,
+    );
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(8)
         .timeout(Duration::from_secs(12))
         .build()
-        .expect("Failed initializing HTTP client");
+        .map_err(|e| format!("Failed initializing HTTP client: {e}"))?;
 
-    let (rp, botguard_available, cache_dir) =
-        build_rustypipe().expect("Failed initializing RustyPipe");
+    let (rp, botguard_available, cache_dir) = build_rustypipe()?;
     let has_cookie = rp.user_auth_check_cookie().await.is_ok();
     let has_oauth = rp.user_auth_check_login().await.is_ok();
     let yt_dlp_bin = detect_yt_dlp();
@@ -5584,9 +6244,12 @@ async fn main() {
         home_progress_cache: Mutex::new(None),
         artwork_urls: Mutex::new(HashMap::new()),
         artwork_memory: Mutex::new(HashMap::new()),
-        artwork_locks: Mutex::new(HashMap::new()),
+        artwork_locks: Flights::new(),
         visitor: AsyncMutex::new(None),
         track_details_cache: Mutex::new(HashMap::new()),
+        track_details_flights: Flights::new(),
+        track_details_slots: tokio::sync::Semaphore::new(TRACK_DETAILS_CONCURRENCY),
+        search_background_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_BACKGROUND_CAP)),
     });
     spawn_runtime_warmup(Arc::clone(&state));
 
@@ -5627,14 +6290,97 @@ async fn main() {
     } else {
         println!("Bearer credential: {}", sidecar_file(&plugin_dir).display());
     }
-    axum::serve(listener, app)
-        .await
-        .expect("Bridge HTTP server failed");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await
+    };
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => {
+            result.map_err(|e| format!("Bridge HTTP server failed: {e}"))
+        }
+        result = shutdown_signal() => {
+            result?;
+            let _ = stop_tx.send(());
+            // Drain short requests, but never hang shutdown on an active stream.
+            match tokio::time::timeout(Duration::from_secs(3), &mut server).await {
+                Ok(result) => result.map_err(|e| format!("Bridge HTTP server failed: {e}")),
+                Err(_) => Ok(()),
+            }
+        },
+    }
+}
+
+async fn shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())
+            .map_err(|e| format!("Failed registering SIGTERM handler: {e}"))?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map_err(|e| format!("Failed registering Ctrl-C handler: {e}")),
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| format!("Failed registering Ctrl-C handler: {e}"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_accepts_only_literal_loopback_and_formats_ipv6() {
+        assert_eq!(
+            origin_for_addr(parse_bind_address("127.0.0.1:47910").unwrap()),
+            "http://127.0.0.1:47910"
+        );
+        assert_eq!(
+            origin_for_addr(parse_bind_address("[::1]:47910").unwrap()),
+            "http://[::1]:47910"
+        );
+        assert_eq!(parse_bind_address("[::1]:0").unwrap().port(), 0);
+        for addr in [
+            "0.0.0.0:47910",
+            "[::]:47910",
+            "127.0.0.2:47910",
+            "192.168.1.2:47910",
+            "[::ffff:127.0.0.1]:47910",
+            "localhost:47910",
+            "invalid",
+        ] {
+            assert!(parse_bind_address(addr).is_err(), "{addr}");
+        }
+    }
+
+    #[test]
+    fn startup_compatibility_token_has_the_required_prefix_and_entropy() {
+        let first = generate_compatibility_token().unwrap();
+        let second = generate_compatibility_token().unwrap();
+        assert_eq!(first.len(), 68);
+        assert!(first.starts_with("ytm_"));
+        assert!(first[4..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn optional_binary_sibling_uses_the_target_suffix() {
+        assert_eq!(
+            sibling_binary("yt-dlp").file_name().unwrap(),
+            std::ffi::OsString::from(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
 
     #[test]
     fn manifest_is_complete_and_requires_token() {
@@ -6029,10 +6775,293 @@ mod tests {
             home_progress_cache: Mutex::new(None),
             artwork_urls: Mutex::new(HashMap::new()),
             artwork_memory: Mutex::new(HashMap::new()),
-            artwork_locks: Mutex::new(HashMap::new()),
+            artwork_locks: Flights::new(),
             visitor: AsyncMutex::new(None),
             track_details_cache: Mutex::new(HashMap::new()),
+            track_details_flights: Flights::new(),
+            track_details_slots: tokio::sync::Semaphore::new(TRACK_DETAILS_CONCURRENCY),
+            search_background_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_BACKGROUND_CAP)),
         })
+    }
+
+    #[tokio::test]
+    async fn artwork_memory_budget_evicts_cold_entries_without_reducing_images() {
+        let dir =
+            std::env::temp_dir().join(format!("ytm-bridge-art-budget-{}", std::process::id()));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let now = Instant::now();
+        let image = CachedArtwork {
+            bytes: Bytes::from(vec![0; ARTWORK_MAX_BYTES]),
+            mime: "image/png".into(),
+            at: now,
+            last_used: now,
+        };
+        for id in ["hot", "cold", "other1", "other2"] {
+            artwork_memory_put(&state, id, image.clone());
+        }
+        state
+            .artwork_memory
+            .lock()
+            .unwrap()
+            .get_mut("cold")
+            .unwrap()
+            .last_used -= Duration::from_secs(1);
+        assert_eq!(
+            artwork_memory_get(&state, "hot").unwrap().bytes.len(),
+            ARTWORK_MAX_BYTES
+        );
+        artwork_memory_put(&state, "new", image);
+        let cache = state.artwork_memory.lock().unwrap();
+        assert_eq!(
+            cache.values().map(|entry| entry.bytes.len()).sum::<usize>(),
+            ARTWORK_MEMORY_BYTES
+        );
+        assert!(cache.contains_key("hot"));
+        assert!(!cache.contains_key("cold"));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn page_cache_evicts_one_chain_instead_of_flushing_all() {
+        let dir =
+            std::env::temp_dir().join(format!("ytm-bridge-page-budget-{}", std::process::id()));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        for idx in 0..PAGE_CACHE_CAP {
+            assert!(store_chain(&state, idx.to_string(), vec![None], None, None));
+        }
+        state
+            .page_cache
+            .lock()
+            .unwrap()
+            .get_mut("0")
+            .unwrap()
+            .updated -= Duration::from_secs(1);
+        assert!(store_chain(
+            &state,
+            "replacement".into(),
+            vec![None],
+            None,
+            None
+        ));
+        let cache = state.page_cache.lock().unwrap();
+        assert_eq!(cache.len(), PAGE_CACHE_CAP);
+        assert!(!cache.contains_key("0"));
+        assert!(cache.contains_key("1"));
+        assert!(cache.contains_key("replacement"));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn repeating_continuations_stop_cached_and_cold_walks() {
+        fn fixture(token: &str) -> Paginator<TrackItem> {
+            let mut page = Paginator::default();
+            page.ctoken = Some(token.into());
+            page.endpoint = ContinuationEndpoint::MusicSearch;
+            page
+        }
+        let dir =
+            std::env::temp_dir().join(format!("ytm-bridge-page-cycle-{}", std::process::id()));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let continue_cycle = |cursor: PageCursor| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok(fixture(if cursor.ctoken == "a" { "b" } else { "a" })))
+        };
+        let initial = || std::future::ready(Ok(fixture("a")));
+        let (_, next) =
+            paginated_page_with(&state, "cold".into(), 2, false, initial, continue_cycle)
+                .await
+                .unwrap();
+        assert_eq!(next, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            state.page_cache.lock().unwrap()["cold"].incomplete_at,
+            Some(2)
+        );
+        let mut warm_revision = None;
+        for (page, expected) in [(0, Some(1)), (1, Some(2)), (2, None), (3, None), (4, None)] {
+            let (_, next) =
+                paginated_page_with(&state, "warm".into(), page, false, initial, continue_cycle)
+                    .await
+                    .unwrap();
+            assert_eq!(next, expected);
+            let revision = state.page_cache.lock().unwrap()["warm"].revision;
+            if let Some(first_revision) = warm_revision {
+                assert_eq!(revision, first_revision);
+            } else {
+                warm_revision = Some(revision);
+            }
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        // Replaying a previous page replaces its later continuation sequence.
+        let (_, next) =
+            paginated_page_with(&state, "warm".into(), 1, false, initial, continue_cycle)
+                .await
+                .unwrap();
+        assert_eq!(next, Some(2));
+        assert_ne!(
+            Some(state.page_cache.lock().unwrap()["warm"].revision),
+            warm_revision
+        );
+        let (_, next) = paginated_page_with(&state, "self".into(), 1, false, initial, |cursor| {
+            std::future::ready(Ok(fixture(&cursor.ctoken)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(next, None);
+        assert_eq!(
+            state.page_cache.lock().unwrap()["self"].incomplete_at,
+            Some(1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn account_generation_rejects_stale_home_and_cursor_publication() {
+        let dir =
+            std::env::temp_dir().join(format!("ytm-bridge-page-epoch-{}", std::process::id()));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let current = state.auth_generation.load(Ordering::Acquire);
+        assert!(home_cache_put(
+            &state,
+            &PluginHomeFeed {
+                shelves: Vec::new()
+            },
+            current
+        ));
+        assert!(home_cache_get(&state).is_some());
+        assert!(account_checked_json(&state, Some(current), "current synthetic account").is_ok());
+        state.auth_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(account_checked_json(&state, Some(current), "old synthetic account").is_err());
+        assert_eq!(
+            account_checked_json(&state, None, "guest synthetic response")
+                .unwrap()
+                .0,
+            "guest synthetic response"
+        );
+        assert!(home_cache_get(&state).is_none());
+        assert!(!home_cache_put(
+            &state,
+            &PluginHomeFeed {
+                shelves: Vec::new()
+            },
+            current
+        ));
+        assert!(!store_chain(
+            &state,
+            "stale".into(),
+            vec![None],
+            None,
+            Some(current)
+        ));
+        assert!(!state.page_cache.lock().unwrap().contains_key("stale"));
+        let result = paginated_page_with::<TrackItem, _, _, _, _>(
+            &state,
+            "inflight".into(),
+            0,
+            true,
+            || {
+                state.auth_generation.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(Paginator::default()))
+            },
+            |_| std::future::ready(Ok(Paginator::default())),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!state.page_cache.lock().unwrap().contains_key("inflight"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scoped_health_and_auth_handlers_do_not_disclose_account_or_manager_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-contract-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        *state.consumer_token.lock().unwrap() = Some("matching-only".into());
+        state.has_oauth.store(true, Ordering::Release);
+        let app = Router::new()
+            .route("/v1/health", get(health))
+            .route("/v1/auth/status", get(auth_status))
+            // With OAuth only, account imports must fail before any network attempt.
+            .route("/v1/user/playlists", get(user_playlists))
+            .route("/v1/user/likes", get(user_likes))
+            .route("/v1/user/subscriptions", get(user_subscriptions))
+            // A dummy lyrics handler exercises the restriction without network access.
+            .route("/v1/lyrics/{id}", get(|| async { StatusCode::NO_CONTENT }))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                restrict_consumer,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for token in [None, Some("matching-only")] {
+            let mut request = client.get(format!("http://{addr}/v1/health"));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let body: Value = request.send().await.unwrap().json().await.unwrap();
+            assert_eq!(body["ok"], true);
+            assert!(body.get("authMethod").is_none());
+            assert!(body.get("authenticated").is_none());
+        }
+        let manager: Value = client
+            .get(format!("http://{addr}/v1/health"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(manager["authenticated"], true);
+        assert_eq!(manager["authMethod"], "oauth");
+        let restricted = client
+            .get(format!("http://{addr}/v1/lyrics/test_ID-1"))
+            .bearer_auth("matching-only")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restricted.status(), StatusCode::FORBIDDEN);
+        let restricted: Value = restricted.json().await.unwrap();
+        assert_eq!(restricted["code"], "forbidden");
+        assert!(restricted["error"].as_str().unwrap().contains("audio only"));
+        let unauth = client
+            .get(format!("http://{addr}/v1/auth/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth.json::<Value>().await.unwrap()["code"],
+            "authRequired"
+        );
+        for import in ["playlists", "likes", "subscriptions"] {
+            let response = client
+                .get(format!("http://{addr}/v1/user/{import}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["code"], "authRequired");
+            assert_eq!(body["error"], "YouTube Music web account required");
+        }
+        server.abort();
+        let _ = server.await;
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -6049,7 +7078,7 @@ mod tests {
         let state = test_app_state(reqwest::Client::new(), dir.clone());
         let id = "fixture";
         let key = "artist:tracks:fixture";
-        store_chain(&state, key.to_owned(), vec![None]);
+        assert!(store_chain(&state, key.to_owned(), vec![None], None, None));
         let page = CachedArtistTracks {
             response: PluginArtistTracksPage {
                 tracks: vec![],
@@ -6087,7 +7116,7 @@ mod tests {
             State(state.clone()), HeaderMap::new(), AxumPath(id.into())
         ).await, Err(err) if err.status == StatusCode::UNAUTHORIZED));
 
-        store_chain(&state, key.to_owned(), vec![None]);
+        assert!(store_chain(&state, key.to_owned(), vec![None], None, None));
         assert!(!page.matches_chain(&state, key, 0));
         let retry = state
             .public_artist_tracks
@@ -6413,7 +7442,7 @@ mod tests {
             "streamingData": { "adaptiveFormats": [] }
         });
         let err = parse_visionos_audio_format(&unplayable, None, now).unwrap_err();
-        assert!(err.contains("LOGIN_REQUIRED"));
+        assert_eq!(err.code, api_error::ApiErrorCode::AuthUnavailable);
 
         let expired = json!({
             "playabilityStatus": { "status": "OK" },
@@ -6427,7 +7456,12 @@ mod tests {
                 }]
             }
         });
-        assert!(parse_visionos_audio_format(&expired, None, now).is_err());
+        assert_eq!(
+            parse_visionos_audio_format(&expired, None, now)
+                .unwrap_err()
+                .code,
+            api_error::ApiErrorCode::StaleStream
+        );
     }
 
     #[tokio::test]
@@ -6923,5 +7957,336 @@ mod tests {
             .unwrap_err();
         assert!(err.refresh);
         assert!(err.message.contains("403"));
+        assert_eq!(err.api.status, StatusCode::GONE);
+    }
+
+    #[test]
+    fn signed_media_uri_and_headers_are_strict() {
+        for url in [
+            "https://rr1.sn-a.googlevideo.com/videoplayback?itag=140",
+            "https://rr2---sn-a.googlevideo.com/videoplayback/id/fixture",
+        ] {
+            assert!(valid_visionos_audio_url(url).is_some(), "{url}");
+        }
+        for url in [
+            "https://127.0.0.1/videoplayback",
+            "https://[::1]/videoplayback",
+            "https://googlevideo.com/videoplayback",
+            "https://rr1.googlevideo.com.evil.example/videoplayback",
+            "https://rr1.googlevideo.com:8443/videoplayback",
+            "https://rr1.googlevideo.com/videoplayback#fragment",
+            "https://rr1.googlevideo.com/redirect?url=http://localhost/",
+            "https://rr1.googlevideo.com/videoplayback/../redirect",
+            "https://.googlevideo.com/videoplayback",
+            "https://evil_googlevideo.googlevideo.com/videoplayback",
+        ] {
+            assert!(valid_visionos_audio_url(url).is_none(), "{url}");
+        }
+        let headers = header_map_from_ytdlp(&json!({
+            "http_headers": {
+                "User-Agent": "fixture",
+                "Accept-Language": "en",
+                "Host": "127.0.0.1",
+                "rAnGe": "bytes=0-1",
+                "Cookie": "private",
+                "Authorization": "private",
+                "Accept-Encoding": "gzip"
+            }
+        }));
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers["User-Agent"], "fixture");
+    }
+
+    #[test]
+    fn resolve_request_force_refresh_is_optional_and_typed() {
+        let regular: ResolveRequest =
+            serde_json::from_value(json!({"remoteId":"fixture"})).unwrap();
+        assert!(!regular.force_refresh);
+        let fresh: ResolveRequest = serde_json::from_value(json!({
+            "remoteId":"fixture", "quality":"high", "forceRefresh":true
+        }))
+        .unwrap();
+        assert!(fresh.force_refresh);
+        assert_eq!(fresh.quality.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn audio_proxy_head_and_first_range_failures_keep_http_contract() {
+        async fn rate_limited() -> Response {
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "7")
+                .body(Body::empty())
+                .unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let app = Router::new().route("/audio", get(rate_limited));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-proxy-first-error-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let track = audio_track_for(&state, "fixture");
+        *track.meta.write().await = Some(AudioMeta {
+            total_len: 1024,
+            mime: "audio/mp4".into(),
+            bitrate: None,
+            loudness_db: None,
+            duration_ms: None,
+        });
+        *track.primary.write().await = Some(UpstreamStream {
+            url: url.clone(),
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 3600,
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: 1024,
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        headers.insert(header::RANGE, "bytes=100-199".parse().unwrap());
+        let head = serve_audio(
+            State(Arc::clone(&state)),
+            axum::http::Method::HEAD,
+            headers.clone(),
+            AxumPath("fixture".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(head.headers()[header::CONTENT_RANGE], "bytes 100-199/1024");
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "100");
+        assert!(axum::body::to_bytes(head.into_body(), 1)
+            .await
+            .unwrap()
+            .is_empty());
+        let error = serve_audio(
+            State(Arc::clone(&state)),
+            axum::http::Method::GET,
+            headers,
+            AxumPath("fixture".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.retry_after_ms, Some(7000));
+        let probe = probe_stream_total(&state.http, &url, &HashMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(probe.status, StatusCode::TOO_MANY_REQUESTS);
+        // A normal seek after a fresh URL has exactly the requested bytes and
+        // its last short chunk does not include any bytes past the requested end.
+        let data = Arc::new((0..1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let (fresh, hits) = spawn_range_server(Arc::clone(&data), None).await;
+        track.primary.write().await.as_mut().unwrap().url = fresh;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        headers.insert(header::RANGE, "bytes=1000-".parse().unwrap());
+        let seek = serve_audio(
+            State(Arc::clone(&state)),
+            axum::http::Method::GET,
+            headers,
+            AxumPath("fixture".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seek.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            seek.headers()[header::CONTENT_RANGE],
+            "bytes 1000-1023/1024"
+        );
+        assert_eq!(seek.headers()[header::CONTENT_LENGTH], "24");
+        let body = axum::body::to_bytes(seek.into_body(), 25).await.unwrap();
+        assert_eq!(&body[..], &data[1000..]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        server.abort();
+        drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn probe_drains_only_the_requested_byte_and_checks_total() {
+        let (url, hits) = spawn_range_server(Arc::new(vec![0; 1024]), None).await;
+        assert_eq!(
+            probe_stream_total(&reqwest::Client::new(), &url, &HashMap::new())
+                .await
+                .unwrap(),
+            1024
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_ambiguous_or_encoded_partial_responses() {
+        async fn malformed_probe(AxumPath(kind): AxumPath<String>) -> Response {
+            let mut response = Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, "bytes 0-0/1024");
+            let body = match kind.as_str() {
+                "duplicate" => {
+                    response = response.header(header::CONTENT_RANGE, "bytes 0-0/2048");
+                    Body::from(vec![0u8])
+                }
+                "encoded" => {
+                    response = response.header(header::CONTENT_ENCODING, "gzip");
+                    Body::from(vec![0u8])
+                }
+                "length" => {
+                    response = response.header(header::CONTENT_LENGTH, "2");
+                    Body::from(vec![0u8; 2])
+                }
+                _ => panic!("unknown test fixture"),
+            };
+            response.body(body).unwrap()
+        }
+        let app = Router::new().route("/{kind}", get(malformed_probe));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for kind in ["duplicate", "encoded", "length"] {
+            let error =
+                probe_stream_total(&client, &format!("http://{addr}/{kind}"), &HashMap::new())
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_GATEWAY, "{kind}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_resolution_preserves_caller_scope_even_with_cached_media() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-resolver-scope-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let manager_bytes = vec![17u8; 8];
+        std::fs::write(dir.join("media").join("fixture.m4a"), &manager_bytes).unwrap();
+        let upstream_bytes = Arc::new(vec![23u8; 8]);
+        let (url, hits) = spawn_range_server(Arc::clone(&upstream_bytes), None).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut state = test_app_state(client.clone(), dir.clone());
+        Arc::get_mut(&mut state).unwrap().bind_addr = addr;
+        *state.consumer_token.lock().unwrap() = Some("matching-only".into());
+        let track = audio_track_for(&state, "fixture");
+        *track.meta.write().await = Some(AudioMeta {
+            total_len: upstream_bytes.len() as u64,
+            mime: "audio/mp4".into(),
+            bitrate: Some(128),
+            loudness_db: None,
+            duration_ms: None,
+        });
+        *track.primary.write().await = Some(UpstreamStream {
+            url,
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 3600,
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: upstream_bytes.len() as u64,
+        });
+        let app = Router::new()
+            .route("/v1/streams/resolve", post(resolve_stream))
+            .route("/v1/audio/{remote_id}", get(serve_audio))
+            .route("/v1/media/{filename}", get(serve_media))
+            .route("/v1/auth/status", get(auth_status))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                restrict_consumer,
+            ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let resolve = format!("http://{addr}/v1/streams/resolve");
+        let manager: Value = client
+            .post(&resolve)
+            .bearer_auth("test-token")
+            .json(&json!({"remoteId":"fixture"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let matching: Value = client
+            .post(&resolve)
+            .bearer_auth("matching-only")
+            .json(&json!({"remoteId":"fixture"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            manager["url"],
+            format!("http://{addr}/v1/media/fixture.m4a")
+        );
+        assert_eq!(manager["headers"]["Authorization"], "Bearer test-token");
+        assert_eq!(matching["url"], format!("http://{addr}/v1/audio/fixture"));
+        assert_eq!(matching["headers"]["Authorization"], "Bearer matching-only");
+        assert!(!matching.to_string().contains("test-token"));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        for path in ["/v1/media/fixture.m4a", "/v1/auth/status"] {
+            let denied = client
+                .get(format!("http://{addr}{path}"))
+                .bearer_auth("matching-only")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
+        let manager_body = client
+            .get(manager["url"].as_str().unwrap())
+            .header(
+                header::AUTHORIZATION,
+                manager["headers"]["Authorization"].as_str().unwrap(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&manager_body[..], manager_bytes.as_slice());
+        let matching_body = client
+            .get(matching["url"].as_str().unwrap())
+            .header(
+                header::AUTHORIZATION,
+                matching["headers"]["Authorization"].as_str().unwrap(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&matching_body[..], upstream_bytes.as_slice());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        server.abort();
+        let _ = server.await;
+        drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

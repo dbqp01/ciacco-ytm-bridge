@@ -9,6 +9,27 @@ use std::collections::HashMap;
 
 use crate::{PluginAlbum, PluginArtist, PluginPlaylist, PluginSearchItem, PluginTrack};
 
+/// Search and radio are candidate sets, not ordered playlist occurrences.
+/// Remove only exact raw rows before expensive enrichment; preserve distinct
+/// metadata variants, case-sensitive IDs, and unidentified rows.
+pub(crate) fn dedup_exact_tracks(
+    items: Vec<rustypipe::model::TrackItem>,
+) -> Vec<rustypipe::model::TrackItem> {
+    let mut output = Vec::<rustypipe::model::TrackItem>::with_capacity(items.len());
+    let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+    for item in items {
+        if !item.id.trim().is_empty() {
+            let positions = by_id.entry(item.id.clone()).or_default();
+            if positions.iter().any(|&index| output[index] == item) {
+                continue;
+            }
+            positions.push(output.len());
+        }
+        output.push(item);
+    }
+    output
+}
+
 /// An item that can be merged conservatively across page boundaries.
 ///
 /// `same_variant` must distinguish meaningful versions and credits, while
@@ -372,6 +393,40 @@ mod tests {
 
     fn snapshot(items: impl serde::Serialize) -> Value {
         serde_json::to_value(items).unwrap()
+    }
+
+    #[test]
+    fn exact_raw_duplicate_filter_preserves_variants_and_order() {
+        let raw: rustypipe::model::TrackItem = serde_json::from_value(json!({
+            "id": "CaseSensitive", "name": "Synthetic track", "duration": 123,
+            "cover": [], "artists": [], "artist_id": null, "album": null,
+            "view_count": null, "track_type": "track", "track_nr": null, "by_va": false
+        }))
+        .unwrap();
+        let mut alternate = raw.clone();
+        alternate.name = "Synthetic track (Live)".into();
+        let mut case_distinct = raw.clone();
+        case_distinct.id = "casesensitive".into();
+        let mut unidentified = raw.clone();
+        unidentified.id.clear();
+        let rows = dedup_exact_tracks(vec![
+            raw.clone(),
+            alternate.clone(),
+            raw.clone(),
+            case_distinct.clone(),
+            unidentified.clone(),
+            unidentified.clone(),
+        ]);
+        assert_eq!(
+            rows,
+            vec![
+                raw,
+                alternate,
+                case_distinct,
+                unidentified.clone(),
+                unidentified
+            ]
+        );
     }
 
     #[test]

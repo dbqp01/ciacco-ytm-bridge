@@ -1,22 +1,19 @@
 //! Route-level authorization for management and audio-matching callers.
 //!
-//! The router has no public routes today. Unknown methods and paths require
-//! management privileges so a new route never becomes available to the
-//! restricted compatibility credential merely because it was not classified.
+//! The public readiness probe returns only minimal health information. Unknown
+//! methods and paths require management privileges so a new route never becomes
+//! available to the restricted compatibility credential without classification.
 
 use axum::http::Method;
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessScope {
     Manage,
     MatchAudio,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteCapability {
-    Public,
     MatchAudio,
     Manage,
 }
@@ -30,6 +27,7 @@ pub fn capability_for(method: &Method, path: &str) -> RouteCapability {
     let audio_id = path.strip_prefix("/v1/audio/").unwrap_or_default();
     if method == Method::GET
         && !audio_id.is_empty()
+        && audio_id.len() <= 128
         && audio_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -46,7 +44,6 @@ pub fn capability_for(method: &Method, path: &str) -> RouteCapability {
 
 pub const fn authorize(scope: AccessScope, capability: RouteCapability) -> bool {
     match capability {
-        RouteCapability::Public => true,
         RouteCapability::MatchAudio => true,
         RouteCapability::Manage => matches!(scope, AccessScope::Manage),
     }
@@ -132,11 +129,12 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_scope_has_only_the_three_exact_routes() {
+    fn compatibility_scope_has_only_exact_matching_routes_and_audio_ids() {
         for (method, path) in [
             (Method::GET, "/v1/health"),
             (Method::GET, "/v1/search"),
             (Method::POST, "/v1/streams/resolve"),
+            (Method::GET, "/v1/audio/test_ID-1"),
         ] {
             assert_eq!(capability_for(&method, path), RouteCapability::MatchAudio);
         }
@@ -152,12 +150,27 @@ mod tests {
             (Method::POST, "/v1/auth/logout"),
             (Method::GET, "/v1/home"),
             (Method::GET, "/v1/user/likes"),
+            (Method::GET, "/v1/lyrics/test_ID-1"),
+            (Method::POST, "/v1/audio/test_ID-1"),
+            (Method::HEAD, "/v1/audio/test_ID-1"),
+            (Method::GET, "/v1/audio/"),
+            (Method::GET, "/v1/audio/test_ID-1/"),
+            (Method::GET, "/v1/audio/a%2fb"),
+            (Method::GET, "/v1/media/test_ID-1.m4a"),
         ] {
             assert!(!authorize(
                 AccessScope::MatchAudio,
                 capability_for(&method, path)
             ));
         }
+        assert_eq!(
+            capability_for(&Method::GET, &format!("/v1/audio/{}", "a".repeat(128))),
+            RouteCapability::MatchAudio
+        );
+        assert_eq!(
+            capability_for(&Method::GET, &format!("/v1/audio/{}", "a".repeat(129))),
+            RouteCapability::Manage
+        );
     }
 
     #[test]
@@ -173,8 +186,6 @@ mod tests {
             AccessScope::MatchAudio,
             capability_for(&Method::HEAD, "/v1/health")
         ));
-        assert!(authorize(AccessScope::Manage, RouteCapability::Public));
-        assert!(authorize(AccessScope::MatchAudio, RouteCapability::Public));
     }
 
     #[test]

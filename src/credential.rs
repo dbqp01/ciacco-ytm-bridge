@@ -278,8 +278,14 @@ fn validate_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<(), St
 }
 
 fn validate_origin(origin: &str) -> Result<(), String> {
-    let Some(port) = origin.strip_prefix("http://127.0.0.1:") else {
-        return Err("El origen compatible debe ser http://127.0.0.1:<puerto>".into());
+    let Some(port) = origin
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| origin.strip_prefix("http://[::1]:"))
+    else {
+        return Err(
+            "El origen compatible debe ser http://127.0.0.1:<puerto> o http://[::1]:<puerto>"
+                .into(),
+        );
     };
     if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("El puerto del origen compatible no es numérico".into());
@@ -522,6 +528,31 @@ mod tests {
         assert_eq!(calls, 1);
         assert_ne!(first, second);
         assert_external_contract(&fs::read(&path).unwrap(), "http://127.0.0.1:50000", &second);
+    }
+
+    #[test]
+    fn ipv6_loopback_origin_is_valid_but_other_authorities_are_not() {
+        let directory = TestDir::new();
+        let path = directory.sidecar();
+        let origin = "http://[::1]:47910";
+        let generated = token('a');
+        assert_eq!(
+            ensure_compatible(&path, origin, || Ok(generated.clone())).unwrap(),
+            generated
+        );
+        assert_external_contract(&fs::read(&path).unwrap(), origin, &generated);
+        for invalid in [
+            "http://0.0.0.0:47910",
+            "http://127.0.0.2:47910",
+            "http://[::]:47910",
+            "http://[::ffff:127.0.0.1]:47910",
+            "http://localhost:47910",
+            "http://[::1]:0",
+            "http://[::1]:47910/path",
+            "http://[::1]:47910@evil.test",
+        ] {
+            assert!(validate_origin(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

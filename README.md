@@ -48,14 +48,16 @@ Variables de entorno:
 
 | Variable | Por defecto | Uso |
 |---|---|---|
-| `YTM_BRIDGE_BIND` | `127.0.0.1:47910` | `host:puerto`; `:0` elige un puerto libre. Escucha en loopback. |
+| `YTM_BRIDGE_BIND` | `127.0.0.1:47910` | `127.0.0.1:puerto` o `[::1]:puerto`; puerto 0 elige uno libre. LAN/wildcard rechazados. |
 | `YTM_BRIDGE_TOKEN` | `sidecar.json` | Token Bearer explícito. Si se define, no se lee ni se escribe en disco. |
 | `CIACCO_PLUGIN_TOKEN_DIR` | `%LOCALAPPDATA%\ciacco\plugins` | Raíz de credenciales compartida con el host (`<raíz>/<plugin-id>/sidecar.json`). |
 | `CIACCO_PLUGIN_DATA_DIR` | no definido | Directorio de datos del servicio inyectado por Ciacco; la caché va en `<dir>\cache`. |
-| `YTM_BRIDGE_TOKEN_DIR` | `<raíz>/ytm-bridge` | Sobrescribe directamente el directorio de este plugin; contiene `sidecar.json`. |
+| `YTM_BRIDGE_TOKEN_DIR` | `<raíz>/yt-music` | Sobrescribe directamente el directorio de este plugin; contiene `sidecar.json`. |
 | `YTM_BRIDGE_CACHE_DIR` | `<CIACCO_PLUGIN_DATA_DIR>\cache` o `.rustypipe-cache` junto al exe | Caché de rustypipe, sesión y media cacheada. |
+| `YTM_BRIDGE_DISABLE_YT_DLP` | no definido | `1` desactiva el respaldo opcional yt-dlp. |
+| `YTM_BRIDGE_ALLOW_YT_DLP_PATH` | no definido | `1` permite la búsqueda en PATH si no existe un ejecutable vecino válido. |
 
-El token es obligatorio para todos los endpoints salvo `GET /v1/health` (que solo informa estado mínimo: `status`, `service`, `version`, `authRequired`, `serviceRunning`, `ytDlp`). Se genera una vez y se guarda atómicamente en `%LOCALAPPDATA%\ciacco\plugins\ytm-bridge\sidecar.json` con `{"pluginId":"ytm-bridge","origin":"http://127.0.0.1:47910","token":"..."}`. El host de Ciacco solo descubre la credencial si `pluginId` y `origin` coinciden exactamente con el manifiesto y la URL en uso, el plugin declara `auth` y `allowLocalhost`, y el origen es loopback literal. Por eso el modo automático usa `127.0.0.1:47910`; con `:0`, otro puerto o `YTM_BRIDGE_TOKEN` hay que configurar `baseUrl`/`bearerToken` en Ciacco. El bridge no imprime tokens ni URLs firmadas en sus logs.
+El token es obligatorio para todos los endpoints salvo `GET /v1/health` (que solo informa estado mínimo: `status`, `service`, `version`, `authRequired`, `serviceRunning`, `ytDlp`). Se genera una vez y se guarda atómicamente en `%LOCALAPPDATA%\ciacco\plugins\yt-music\sidecar.json` con `{"pluginId":"yt-music","origin":"http://127.0.0.1:47910","token":"..."}`. El host de Ciacco solo descubre la credencial si `pluginId` y `origin` coinciden exactamente con el manifiesto y la URL en uso, el plugin declara `auth` y `allowLocalhost`, y el origen es loopback literal. Por eso el modo automático usa `127.0.0.1:47910`; con `:0`, otro puerto o `YTM_BRIDGE_TOKEN` hay que configurar `baseUrl`/`bearerToken` en Ciacco. El bridge no imprime tokens ni URLs firmadas en sus logs. El Bearer secundario (ytm-bridge/sidecar.json dentro del directorio de yt-music) no da acceso de gestión. Consulta el [alcance exacto, los errores tipados y la portabilidad](docs/streaming-providers.md). El soporte de código fuente en otros sistemas no implica que existan artefactos de distribución para ellos.
 
 ### CLI
 
@@ -90,11 +92,11 @@ Para probar el paquete local sin catálogo:
 
 ```powershell
 ciacco plugin install .\dist\plugin
-ciacco plugin search ytm-bridge "daft punk"
-ciacco plugin download ytm-bridge <remoteId>
+ciacco plugin search yt-music "<consulta>"
+ciacco plugin download yt-music <remoteId>
 ```
 
-En el escritorio, `Fuentes → Instaladas` muestra el estado real (`Conectada`, `Detenida`, `Error`), el panel **Cuenta de YouTube Music Bridge** con `Conectar cuenta` / `Cerrar sesión`, y botones `Conectar`, `Reintentar` y `Detener`. El panel ofrece el flujo OAuth device de Google (código y enlace de verificación) y distingue OAuth de las cookies necesarias para importar la biblioteca. El manifiesto usa `endpoint` `http://127.0.0.1:47910` (`baseUrl` opcional); `bearerToken` solo hace falta para un bridge remoto o con `YTM_BRIDGE_TOKEN`, porque el host descubre automáticamente `<plugins>/ytm-bridge/sidecar.json` si coinciden plugin y origen loopback. Declara `home`, `health`, `search`, `lyrics`, `stream`, `download`, `import_playlists`, `import_likes`, `import_subscriptions` y `auth`; desactivar el plugin, detener el servicio o cerrar Ciacco corta todo acceso.
+En el escritorio, `Fuentes → Instaladas` muestra el estado real (`Conectada`, `Detenida`, `Error`), el panel **Cuenta de YouTube Music Bridge** con `Conectar cuenta` / `Cerrar sesión`, y botones `Conectar`, `Reintentar` y `Detener`. El panel ofrece el flujo OAuth device de Google (código y enlace de verificación) y distingue OAuth de las cookies necesarias para importar la biblioteca. El manifiesto usa `endpoint` `http://127.0.0.1:47910` (`baseUrl` opcional); `bearerToken` solo hace falta para un bridge remoto o con `YTM_BRIDGE_TOKEN`, porque el host descubre automáticamente `<plugins>/yt-music/sidecar.json` si coinciden plugin y origen loopback. Declara `home`, `health`, `search`, `lyrics`, `stream`, `download`, `import_playlists`, `import_likes`, `import_subscriptions` y `auth`; desactivar el plugin, detener el servicio o cerrar Ciacco corta todo acceso.
 
 ## Endpoints
 
