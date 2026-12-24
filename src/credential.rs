@@ -5,9 +5,10 @@
 //! is replaced with a newly generated token. Invalid, foreign, oversized, or
 //! symlinked files are rejected and left untouched rather than clobbered.
 //!
-//! Initial publication uses an atomic, no-clobber hard link. Replacement uses
-//! a same-directory rename, retaining the existing file on failure. Temporary
-//! files never move outside the private credential directory.
+//! Desktop initial publication uses an atomic no-clobber hard link. Android
+//! app_data_file SELinux policy forbids hard links, so cooperating writers hold
+//! a persistent private lock across existence checks and same-directory rename.
+//! Replacement remains atomic; temporary files stay in the private directory.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -20,6 +21,138 @@ use serde::{Deserialize, Serialize};
 pub const COMPAT_PLUGIN_ID: &str = "ytm-bridge";
 const MAX_SIDECAR_BYTES: u64 = 16 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublicationPolicy {
+    HardLink,
+    LockedRename,
+}
+
+impl PublicationPolicy {
+    pub(crate) const fn for_target() -> Self {
+        if cfg!(target_os = "android") {
+            Self::LockedRename
+        } else {
+            Self::HardLink
+        }
+    }
+}
+
+/// Android's no-clobber check and rename are serialized by the same adjacent
+/// lock file for every cooperating writer. The file stays present even after
+/// unlocking, so competing instances never acquire different lock inodes.
+/// It contains no credential material.
+pub(crate) struct PublicationGuard {
+    policy: PublicationPolicy,
+    _lock: Option<File>,
+}
+
+impl PublicationGuard {
+    pub(crate) fn acquire(destination: &Path, policy: PublicationPolicy) -> io::Result<Self> {
+        if policy == PublicationPolicy::HardLink {
+            return Ok(Self {
+                policy,
+                _lock: None,
+            });
+        }
+        create_private_parent(destination).map_err(io::Error::other)?;
+        let mut name = destination
+            .file_name()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Secret path has no file name")
+            })?
+            .to_os_string();
+        name.push(".lock");
+        let lock_path = destination.with_file_name(name);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => validate_file_metadata(&lock_path, &meta).map_err(io::Error::other)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&lock_path)?;
+        validate_file_metadata(&lock_path, &file.metadata()?).map_err(io::Error::other)?;
+        validate_file_metadata(&lock_path, &fs::symlink_metadata(&lock_path)?)
+            .map_err(io::Error::other)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        policy,
+                        _lock: Some(file),
+                    })
+                }
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Secret publication lock is busy",
+                    ));
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(err),
+            }
+        }
+    }
+
+    pub(crate) fn publish_new(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        match self.policy {
+            PublicationPolicy::HardLink => fs::hard_link(source, destination),
+            PublicationPolicy::LockedRename => {
+                // On Android the app-private directory and this held lock
+                // serialize the check and rename; never overwrite another
+                // cooperating writer's published credential.
+                match fs::symlink_metadata(destination) {
+                    Ok(_) => Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Secret file already exists",
+                    )),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::rename(source, destination)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    /// Restore a dormant secret without clobbering a competing destination.
+    /// Desktop retains a successfully restored link even if removing the
+    /// old inactive name fails, matching the existing rollback contract.
+    pub(crate) fn restore_new(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        self.publish_new(source, destination)?;
+        if self.policy == PublicationPolicy::HardLink {
+            fs::remove_file(source)?;
+        }
+        Ok(())
+    }
+
+    /// Move a secret without overwriting a competing destination. The source
+    /// remains recoverable if the operation fails.
+    pub(crate) fn move_new(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        self.publish_new(source, destination)?;
+        if self.policy == PublicationPolicy::HardLink {
+            if let Err(err) = fs::remove_file(source) {
+                let _ = fs::remove_file(destination);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The two caller-visible values. `pluginId` is fixed by this module.
 #[derive(Clone, PartialEq, Eq)]
@@ -39,15 +172,29 @@ impl CompatibilityCredentialStore {
         }
     }
 
-    pub fn ensure_compatible<F>(&self, origin: &str, mut generate: F) -> Result<String, String>
+    pub fn ensure_compatible<F>(&self, origin: &str, generate: F) -> Result<String, String>
+    where
+        F: FnMut() -> Result<String, String>,
+    {
+        self.ensure_compatible_with_policy(origin, generate, PublicationPolicy::for_target())
+    }
+
+    fn ensure_compatible_with_policy<F>(
+        &self,
+        origin: &str,
+        mut generate: F,
+        policy: PublicationPolicy,
+    ) -> Result<String, String>
     where
         F: FnMut() -> Result<String, String>,
     {
         validate_origin(origin)?;
+        let guard = PublicationGuard::acquire(&self.sidecar_path, policy)
+            .map_err(|err| write_error(&self.sidecar_path, err))?;
 
         // The audio consumer follows this pointer, but never receives management access.
         for _ in 0..4 {
-            ensure_management_key(&self.sidecar_path)?;
+            ensure_management_key(&self.sidecar_path, policy)?;
             let current = read_credential(&self.sidecar_path)?;
             if let Some(credential) = &current {
                 if credential.origin == origin {
@@ -68,7 +215,7 @@ impl CompatibilityCredentialStore {
             let temporary = PrivateTemp::create(&self.sidecar_path, &credential)
                 .map_err(|error| write_error(&self.sidecar_path, error))?;
             let published = match current {
-                None => temporary.publish_new(&self.sidecar_path),
+                None => temporary.publish_new(&self.sidecar_path, &guard),
                 Some(_) => temporary.publish_replace(&self.sidecar_path),
             };
             if let Err(error) = published {
@@ -113,6 +260,8 @@ where
 /// credential, sessions, caches, or any parent directory. Call this from the
 /// main logout flow to revoke the compatibility caller's persisted access.
 pub fn revoke_compat_credential(path: &Path) -> Result<(), String> {
+    let _guard = PublicationGuard::acquire(path, PublicationPolicy::for_target())
+        .map_err(|err| write_error(path, err))?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -128,8 +277,9 @@ pub fn revoke_compat_credential(path: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(|error| io_error("No se pudo revocar", path, error))
 }
 
-pub fn ensure_management_key(sidecar_path: &Path) -> Result<(), String> {
+fn ensure_management_key(sidecar_path: &Path, policy: PublicationPolicy) -> Result<(), String> {
     let path = sidecar_path.with_file_name(".source");
+    let guard = PublicationGuard::acquire(&path, policy).map_err(|err| write_error(&path, err))?;
     for _ in 0..4 {
         match read_management_key(&path)? {
             Some(()) => return Ok(()),
@@ -147,8 +297,16 @@ pub fn ensure_management_key(sidecar_path: &Path) -> Result<(), String> {
                     "sourcePlugin": "yt-music",
                 }))
                 .map_err(|error| error.to_string())?;
-                fs::write(&temporary.path, payload).map_err(|error| write_error(&path, error))?;
-                match temporary.publish_new(&path) {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&temporary.path)
+                    .map_err(|error| write_error(&path, error))?;
+                file.write_all(&payload)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|error| write_error(&path, error))?;
+                drop(file);
+                match temporary.publish_new(&path, &guard) {
                     Ok(()) => return Ok(()),
                     Err(error)
                         if matches!(
@@ -371,10 +529,8 @@ impl PrivateTemp {
         result.map(|()| temporary)
     }
 
-    fn publish_new(self, destination: &Path) -> io::Result<()> {
-        // hard_link creates destination only if it does not exist, unlike an
-        // overwriting rename. Both paths are in the same private directory.
-        fs::hard_link(&self.path, destination)
+    fn publish_new(self, destination: &Path, guard: &PublicationGuard) -> io::Result<()> {
+        guard.publish_new(&self.path, destination)
     }
 
     fn publish_replace(self, destination: &Path) -> io::Result<()> {
@@ -540,6 +696,66 @@ mod tests {
     }
 
     #[test]
+    fn android_locked_rename_policy_converges_and_preserves_existing_credentials() {
+        let directory = TestDir::new();
+        let path = directory.sidecar();
+        let store = CompatibilityCredentialStore::new(&path);
+        let barrier = std::sync::Barrier::new(2);
+        let policy = PublicationPolicy::LockedRename;
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                store
+                    .ensure_compatible_with_policy(ORIGIN, || Ok(token('a')), policy)
+                    .unwrap()
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                store
+                    .ensure_compatible_with_policy(ORIGIN, || Ok(token('b')), policy)
+                    .unwrap()
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(first, second);
+        assert_external_contract(&fs::read(&path).unwrap(), ORIGIN, &first);
+        let pointer: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.with_file_name(".source")).unwrap()).unwrap();
+        assert_eq!(pointer, serde_json::json!({"sourcePlugin":"yt-music"}));
+        let sidecar_lock = path.with_file_name("sidecar.json.lock");
+        let pointer_lock = path.with_file_name(".source.lock");
+        assert!(sidecar_lock.is_file() && pointer_lock.is_file());
+        assert_eq!(fs::metadata(&sidecar_lock).unwrap().len(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&sidecar_lock).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let old_bytes = fs::read(&path).unwrap();
+        let guard = PublicationGuard::acquire(&path, policy).unwrap();
+        let temp = path.with_file_name("synthetic-colliding-publish");
+        fs::write(&temp, b"foreign synthetic bytes").unwrap();
+        assert_eq!(
+            guard.publish_new(&temp, &path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), old_bytes);
+        assert!(temp.exists());
+        drop(guard);
+
+        // Malformed data is still rejected and preserved on Android policy.
+        fs::write(&path, b"not JSON").unwrap();
+        assert!(store
+            .ensure_compatible_with_policy(ORIGIN, || Ok(token('c')), policy)
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"not JSON");
+    }
+
+    #[test]
     fn collision_does_not_delete_another_temporary_file() {
         let directory = TestDir::new();
         let path = directory.sidecar();
@@ -561,7 +777,9 @@ mod tests {
         let path = directory.sidecar().with_file_name(".source");
         let bytes = vec![b'x'; MAX_SIDECAR_BYTES as usize + 1];
         fs::write(&path, &bytes).unwrap();
-        assert!(ensure_management_key(&directory.sidecar()).is_err());
+        assert!(
+            ensure_management_key(&directory.sidecar(), PublicationPolicy::for_target()).is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 

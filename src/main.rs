@@ -6497,6 +6497,17 @@ fn read_sidecar_credential(path: &Path) -> Result<Option<SidecarCredential>, Str
 }
 
 fn write_private_file(path: &Path, payload: &[u8], replace: bool) -> std::io::Result<()> {
+    let guard =
+        credential::PublicationGuard::acquire(path, credential::PublicationPolicy::for_target())?;
+    write_private_file_locked(path, payload, replace, &guard)
+}
+
+fn write_private_file_locked(
+    path: &Path,
+    payload: &[u8],
+    replace: bool,
+    guard: &credential::PublicationGuard,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         credential::create_private_dir(parent).map_err(Error::other)?;
@@ -6539,7 +6550,7 @@ fn write_private_file(path: &Path, payload: &[u8], replace: bool) -> std::io::Re
         if replace {
             std::fs::rename(&tmp, path)
         } else {
-            std::fs::hard_link(&tmp, path)
+            guard.publish_new(&tmp, path)
         }
     });
     let _ = std::fs::remove_file(&tmp);
@@ -6547,7 +6558,10 @@ fn write_private_file(path: &Path, payload: &[u8], replace: bool) -> std::io::Re
 }
 
 fn remove_cookie_copy(cache_dir: &Path) -> std::io::Result<bool> {
-    match std::fs::remove_file(cache_dir.join("cookies.txt")) {
+    let path = cache_dir.join("cookies.txt");
+    let _guard =
+        credential::PublicationGuard::acquire(&path, credential::PublicationPolicy::for_target())?;
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
@@ -6560,6 +6574,7 @@ fn remove_cookie_copy(cache_dir: &Path) -> std::io::Result<bool> {
 struct CookieCopyWithdrawal {
     original: PathBuf,
     inactive: Option<PathBuf>,
+    publication: credential::PublicationGuard,
 }
 
 impl CookieCopyWithdrawal {
@@ -6568,8 +6583,7 @@ impl CookieCopyWithdrawal {
             // Called only when the setter explicitly rejects the new cookie.
             // Never clobber a newly published copy; retain the inactive file
             // for recovery if the filesystem prevents restoration.
-            std::fs::hard_link(&inactive, &self.original)?;
-            std::fs::remove_file(inactive)?;
+            self.publication.restore_new(&inactive, &self.original)?;
         }
         Ok(())
     }
@@ -6595,13 +6609,22 @@ impl Drop for CookieCopyWithdrawal {
 }
 
 fn withdraw_cookie_copy(cache_dir: &Path) -> std::io::Result<CookieCopyWithdrawal> {
+    withdraw_cookie_copy_with_policy(cache_dir, credential::PublicationPolicy::for_target())
+}
+
+fn withdraw_cookie_copy_with_policy(
+    cache_dir: &Path,
+    policy: credential::PublicationPolicy,
+) -> std::io::Result<CookieCopyWithdrawal> {
     use std::io::{Error, ErrorKind};
     let original = cache_dir.join("cookies.txt");
+    let publication = credential::PublicationGuard::acquire(&original, policy)?;
     match std::fs::symlink_metadata(&original) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Ok(CookieCopyWithdrawal {
                 original,
                 inactive: None,
+                publication,
             })
         }
         Err(err) => return Err(err),
@@ -6617,16 +6640,13 @@ fn withdraw_cookie_copy(cache_dir: &Path) -> std::io::Result<CookieCopyWithdrawa
         "inactive.{}",
         generate_token().map_err(Error::other)?
     ));
-    // Same-volume no-clobber publication, just as with the sidecar. Only
-    // after this succeeds do we own the inactive pathname.
-    std::fs::hard_link(&original, &inactive)?;
-    if let Err(err) = std::fs::remove_file(&original) {
-        let _ = std::fs::remove_file(&inactive);
-        return Err(err);
-    }
+    // Same-volume no-clobber move. The Android guard stays held through the
+    // setter and its explicit rollback/discard; never link app_data_file.
+    publication.move_new(&original, &inactive)?;
     Ok(CookieCopyWithdrawal {
         original,
         inactive: Some(inactive),
+        publication,
     })
 }
 
@@ -6634,6 +6654,20 @@ fn load_or_create_credential(
     plugin_dir: &Path,
     env_token: Option<&str>,
     origin: &str,
+) -> Result<String, String> {
+    load_or_create_credential_with_policy(
+        plugin_dir,
+        env_token,
+        origin,
+        credential::PublicationPolicy::for_target(),
+    )
+}
+
+fn load_or_create_credential_with_policy(
+    plugin_dir: &Path,
+    env_token: Option<&str>,
+    origin: &str,
+    policy: credential::PublicationPolicy,
 ) -> Result<String, String> {
     if let Some(token) = env_token.map(str::trim).filter(|s| !s.is_empty()) {
         if token.chars().any(char::is_control) {
@@ -6644,6 +6678,8 @@ fn load_or_create_credential(
     }
     credential::validate_origin(origin)?;
     let path = sidecar_file(plugin_dir);
+    let guard = credential::PublicationGuard::acquire(&path, policy)
+        .map_err(|err| format!("Cannot lock management credential: {err}"))?;
     for _ in 0..4 {
         let previous = read_sidecar_credential(&path)?;
         let token = match &previous {
@@ -6657,7 +6693,7 @@ fn load_or_create_credential(
         };
         let payload = serde_json::to_vec(&record)
             .map_err(|_| "Cannot serialize management credential".to_string())?;
-        match write_private_file(&path, &payload, previous.is_some()) {
+        match write_private_file_locked(&path, &payload, previous.is_some(), &guard) {
             Ok(()) => return Ok(token),
             Err(err) if previous.is_none() && err.kind() == std::io::ErrorKind::AlreadyExists => {
                 continue
@@ -7591,6 +7627,66 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn android_locked_rename_primary_and_optional_cookie_on_host() {
+        use credential::PublicationPolicy;
+        let directory = std::env::temp_dir().join(format!(
+            "ytm-bridge-android-publication-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let policy = PublicationPolicy::LockedRename;
+        let primary = sidecar_file(&directory);
+        let first =
+            load_or_create_credential_with_policy(&directory, None, MANIFEST_ORIGIN, policy)
+                .unwrap();
+        let moved = load_or_create_credential_with_policy(
+            &directory,
+            None,
+            "http://127.0.0.1:50001",
+            policy,
+        )
+        .unwrap();
+        assert_eq!(first, moved);
+        let record = read_sidecar_credential(&primary).unwrap().unwrap();
+        assert_eq!(record.origin, "http://127.0.0.1:50001");
+        assert_eq!(record.token, first);
+        let guard = credential::PublicationGuard::acquire(&primary, policy).unwrap();
+        assert_eq!(
+            write_private_file_locked(&primary, b"not a credential", false, &guard)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        drop(guard);
+        assert_eq!(
+            read_sidecar_credential(&primary).unwrap().unwrap().token,
+            first
+        );
+
+        let cookie = directory.join("cookies.txt");
+        let guard = credential::PublicationGuard::acquire(&cookie, policy).unwrap();
+        write_private_file_locked(&cookie, b"synthetic old mirror", false, &guard).unwrap();
+        drop(guard);
+        let withdrawn = withdraw_cookie_copy_with_policy(&directory, policy).unwrap();
+        let inactive = withdrawn.inactive.as_ref().unwrap().clone();
+        assert!(!cookie.exists() && inactive.exists());
+        withdrawn.restore().unwrap();
+        assert_eq!(std::fs::read(&cookie).unwrap(), b"synthetic old mirror");
+        assert!(!inactive.exists());
+
+        let withdrawn = withdraw_cookie_copy_with_policy(&directory, policy).unwrap();
+        let inactive = withdrawn.inactive.as_ref().unwrap().clone();
+        drop(withdrawn); // ambiguous cancellation must discard, never restore
+        assert!(!cookie.exists() && !inactive.exists());
+        assert!(directory.join("sidecar.json.lock").is_file());
+        assert!(directory.join("cookies.txt.lock").is_file());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
