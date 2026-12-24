@@ -142,6 +142,12 @@ fn error(status: StatusCode, code: &'static str) -> ApiError {
     ApiError {
         status,
         message: code.into(),
+        code: if status == StatusCode::BAD_GATEWAY {
+            crate::api_error::ApiErrorCode::UpstreamUnavailable
+        } else {
+            crate::api_error::ApiErrorCode::InvalidRequest
+        },
+        retry_after_ms: None,
     }
 }
 

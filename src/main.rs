@@ -1,7 +1,11 @@
 //! External YouTube Music sidecar for Ciacco v5 (HTTP plugin runtime).
 
+mod api_error;
+mod caller_auth;
+mod credential;
 mod home_budget;
 mod home_progress;
+mod pagination;
 mod public_cache;
 
 use std::collections::HashMap;
@@ -54,6 +58,7 @@ const MAX_PLAYLIST_PAGES: usize = 200;
 const PLAYLIST_TIME_BUDGET: Duration = Duration::from_secs(10);
 const AUDIO_CHUNK_BYTES: u64 = 256 * 1024;
 const AUDIO_PREFIX_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const AUDIO_FULL_BODY_MAX_BYTES: u64 = 1024 * 1024;
 const AUDIO_TRACK_CACHE_CAP: usize = 8;
 const PREFERRED_AUDIO_ITAG: u32 = 251;
 const FALLBACK_AUDIO_ITAG: u32 = 140;
@@ -110,6 +115,7 @@ const MUSIC_HOME_MAX_ITEMS: usize = 24;
 struct AppState {
     rp: RustyPipe,
     bearer_token: String,
+    consumer_token: Mutex<Option<String>>,
     has_cookie: AtomicBool,
     has_oauth: AtomicBool,
     auth_generation: AtomicU64,
@@ -291,6 +297,8 @@ struct UpstreamStream {
     headers: HashMap<String, String>,
     expires_unix: u64,
     itag: Option<u32>,
+    mime: String,
+    total_len: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -309,6 +317,42 @@ impl UpstreamStream {
     fn is_valid(&self) -> bool {
         self.expires_unix > now_unix() + 30
     }
+
+    fn is_compatible_with(&self, announced: &AudioMeta) -> bool {
+        self.mime == announced.mime && self.total_len == announced.total_len
+    }
+}
+
+fn validate_audio_representation(
+    announced: Option<&AudioMeta>,
+    candidate_itag: Option<u32>,
+    candidate: &AudioMeta,
+) -> Result<(), String> {
+    let Some(announced) = announced else {
+        return Ok(());
+    };
+    if candidate.mime != announced.mime || candidate.total_len != announced.total_len {
+        return Err(format!(
+            "medio de reemplazo incompatible (itag={candidate_itag:?}, mime={}, tamaño={}; anunciado mime={}, tamaño={})",
+            candidate.mime, candidate.total_len, announced.mime, announced.total_len
+        ));
+    }
+    Ok(())
+}
+
+fn validate_primary_refresh(
+    previous: &UpstreamStream,
+    announced: &AudioMeta,
+    candidate: &UpstreamStream,
+    candidate_meta: &AudioMeta,
+) -> Result<(), String> {
+    if candidate.itag != previous.itag {
+        return Err(format!(
+            "refresh cambió el itag {:?} por {:?}",
+            previous.itag, candidate.itag
+        ));
+    }
+    validate_audio_representation(Some(announced), candidate.itag, candidate_meta)
 }
 
 #[derive(Default)]
@@ -354,46 +398,7 @@ impl PageChain {
     }
 }
 
-struct ApiError {
-    status: StatusCode,
-    message: String,
-}
-
-impl ApiError {
-    fn bad_request(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: msg.into(),
-        }
-    }
-
-    fn unauthorized(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            message: msg.into(),
-        }
-    }
-
-    fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: msg.into(),
-        }
-    }
-
-    fn bad_gateway(msg: impl std::fmt::Display) -> Self {
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            message: msg.to_string(),
-        }
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
-    }
-}
+type ApiError = api_error::ApiError;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -597,36 +602,65 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+fn compatibility_sidecar_path() -> PathBuf {
+    resolve_plugin_data_dir()
+        .join(credential::COMPAT_PLUGIN_ID)
+        .join("sidecar.json")
 }
 
-fn bearer_authorized(expected: &str, headers: &HeaderMap) -> bool {
-    if expected.is_empty() {
-        return false;
+fn revoke_compatibility_access(state: &AppState) -> Result<(), String> {
+    let revoked = state
+        .consumer_token
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .is_some();
+    if revoked {
+        credential::revoke_compat_credential(&compatibility_sidecar_path())?;
     }
-    let Some(raw) = headers
+    Ok(())
+}
+
+const COMPATIBILITY_DISABLED: &str =
+    "Cannot start: audio-matching compatibility requires an IPv4 loopback YTM_BRIDGE_BIND";
+
+fn bearer_authorized(expected: &str, headers: &HeaderMap) -> bool {
+    let raw = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let Some((scheme, rest)) = raw.split_once(' ') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("Bearer")
-        && constant_time_eq(rest.trim().as_bytes(), expected.as_bytes())
+        .and_then(|v| v.to_str().ok());
+    caller_auth::bearer_matches(expected, raw)
+}
+
+fn consumer_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    state
+        .consumer_token
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_deref()
+        .is_some_and(|token| bearer_authorized(token, headers))
+}
+
+async fn restrict_consumer(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if consumer_authorized(&state, request.headers())
+        && !caller_auth::authorize(
+            caller_auth::AccessScope::MatchAudio,
+            caller_auth::capability_for(request.method(), request.uri().path()),
+        )
+    {
+        return ApiError::forbidden(
+            "The audio-matching credential permits health, search, stream resolution and lyrics only",
+        )
+        .into_response();
+    }
+    next.run(request).await
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    if bearer_authorized(&state.bearer_token, headers) {
+    if bearer_authorized(&state.bearer_token, headers) || consumer_authorized(state, headers) {
         Ok(())
     } else {
         Err(ApiError::unauthorized("Invalid or missing bearer token"))
@@ -1904,6 +1938,7 @@ async fn auth_logout(
     state.has_oauth.store(false, Ordering::Release);
     state.has_cookie.store(false, Ordering::Release);
     clear_personalized_caches(&state);
+    revoke_compatibility_access(&state).map_err(ApiError::bad_gateway)?;
     Ok(Json(state.auth_status()))
 }
 
@@ -2652,20 +2687,7 @@ async fn search(
 }
 
 fn dedupe_search_items(items: Vec<PluginSearchItem>) -> Vec<PluginSearchItem> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let (kind, remote_id) = match &item {
-            PluginSearchItem::Track(track) => ("track", track.remote_id.as_str()),
-            PluginSearchItem::Album(album) => ("album", album.remote_id.as_str()),
-            PluginSearchItem::Playlist(playlist) => ("playlist", playlist.remote_id.as_str()),
-            PluginSearchItem::Artist(artist) => ("artist", artist.remote_id.as_str()),
-        };
-        if seen.insert((kind, remote_id.to_string())) {
-            out.push(item);
-        }
-    }
-    out
+    pagination::merge_pages([items])
 }
 
 async fn combined_search(
@@ -3178,7 +3200,7 @@ async fn get_radio(
         }
     };
 
-    let rows = enrich_track_items(&state, tracks, "").await;
+    let rows = pagination::merge_pages([enrich_track_items(&state, tracks, "").await]);
     Ok(Json(PluginTracksPage {
         tracks: rows,
         next_page,
@@ -3479,15 +3501,26 @@ impl ProxyTrack {
             return None;
         }
         let meta = self.meta.read().await.clone()?;
-        Some((primary, meta))
+        primary.is_compatible_with(&meta).then_some((primary, meta))
+    }
+
+    async fn ready_secondary(&self) -> Option<UpstreamStream> {
+        let current = self.secondary.read().await.clone()?;
+        if !current.is_valid() {
+            return None;
+        }
+        let announced = self.meta.read().await;
+        if announced
+            .as_ref()
+            .is_some_and(|announced| !current.is_compatible_with(announced))
+        {
+            return None;
+        }
+        Some(current)
     }
 
     async fn has_ready_secondary(&self) -> bool {
-        self.secondary
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(UpstreamStream::is_valid)
+        self.ready_secondary().await.is_some()
     }
 
     async fn ensure_primary(
@@ -3501,7 +3534,24 @@ impl ProxyTrack {
         if let Some(ready) = self.ready_primary().await {
             return Ok(ready);
         }
-        let (upstream, meta) = resolve_primary_with_fallback(state, &self.remote_id, None).await?;
+        let announced = self.meta.read().await.clone();
+        let wanted = announced
+            .as_ref()
+            .map(|_| self.desired_itag.load(Ordering::Acquire));
+        let (upstream, meta) =
+            resolve_primary_with_fallback(state, &self.remote_id, wanted).await?;
+        let previous = self.primary.read().await.clone();
+        if let Some(announced) = announced.as_ref() {
+            let expected = previous.unwrap_or_else(|| UpstreamStream {
+                url: upstream.url.clone(),
+                headers: HashMap::new(),
+                expires_unix: 0,
+                itag: wanted,
+                mime: announced.mime.clone(),
+                total_len: announced.total_len,
+            });
+            validate_primary_refresh(&expected, announced, &upstream, &meta)?;
+        }
         if let Some(itag) = upstream.itag {
             self.desired_itag.store(itag, Ordering::Release);
         }
@@ -3521,9 +3571,27 @@ impl ProxyTrack {
                 return Ok(current);
             }
         }
+        let announced =
+            self.meta.read().await.clone().ok_or_else(|| {
+                "no se puede refrescar el audio sin metadatos anunciados".to_string()
+            })?;
+        let previous = self
+            .primary
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| UpstreamStream {
+                url: stale_url.to_string(),
+                headers: HashMap::new(),
+                expires_unix: 0,
+                itag: Some(self.desired_itag.load(Ordering::Acquire)),
+                mime: announced.mime.clone(),
+                total_len: announced.total_len,
+            });
         let wanted = Some(self.desired_itag.load(Ordering::Acquire));
         let (upstream, meta) =
             resolve_primary_with_fallback(state, &self.remote_id, wanted).await?;
+        validate_primary_refresh(&previous, &announced, &upstream, &meta)?;
         *self.primary.write().await = Some(upstream.clone());
         if self.meta.read().await.is_none() {
             *self.meta.write().await = Some(meta);
@@ -3535,24 +3603,39 @@ impl ProxyTrack {
         self: &Arc<Self>,
         state: &Arc<AppState>,
     ) -> Result<UpstreamStream, String> {
-        if let Some(current) = self.secondary.read().await.clone() {
-            if current.is_valid() {
-                return Ok(current);
-            }
+        if let Some(current) = self.ready_secondary().await {
+            return Ok(current);
         }
         let _guard = self.secondary_resolve.lock().await;
-        if let Some(current) = self.secondary.read().await.clone() {
-            if current.is_valid() {
-                return Ok(current);
-            }
+        if let Some(current) = self.ready_secondary().await {
+            return Ok(current);
         }
         let yt_dlp_bin = state
             .yt_dlp_bin
             .as_ref()
             .ok_or_else(|| "yt-dlp no está disponible para rangos completos".to_string())?;
-        let wanted = self.desired_itag.load(Ordering::Acquire);
-        let (upstream, meta) =
-            resolve_via_yt_dlp(state, yt_dlp_bin, &self.remote_id, wanted).await?;
+        let announced = self.meta.read().await.clone();
+        let wanted = self
+            .secondary
+            .read()
+            .await
+            .as_ref()
+            .and_then(|stream| stream.itag)
+            .unwrap_or_else(|| self.desired_itag.load(Ordering::Acquire));
+        let (upstream, meta) = resolve_via_yt_dlp(
+            state,
+            yt_dlp_bin,
+            &self.remote_id,
+            wanted,
+            announced.as_ref().map(|meta| meta.mime.as_str()),
+        )
+        .await?;
+        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)?;
+        if announced.is_none() {
+            if let Some(itag) = upstream.itag {
+                self.desired_itag.store(itag, Ordering::Release);
+            }
+        }
         *self.secondary.write().await = Some(upstream.clone());
         if self.meta.read().await.is_none() {
             *self.meta.write().await = Some(meta);
@@ -3566,8 +3649,8 @@ impl ProxyTrack {
         stale_url: &str,
     ) -> Result<UpstreamStream, String> {
         let _guard = self.secondary_resolve.lock().await;
-        if let Some(current) = self.secondary.read().await.clone() {
-            if current.url != stale_url && current.is_valid() {
+        if let Some(current) = self.ready_secondary().await {
+            if current.url != stale_url {
                 return Ok(current);
             }
         }
@@ -3575,9 +3658,28 @@ impl ProxyTrack {
             .yt_dlp_bin
             .as_ref()
             .ok_or_else(|| "yt-dlp no está disponible para rangos completos".to_string())?;
-        let wanted = self.desired_itag.load(Ordering::Acquire);
-        let (upstream, meta) =
-            resolve_via_yt_dlp(state, yt_dlp_bin, &self.remote_id, wanted).await?;
+        let announced = self.meta.read().await.clone();
+        let wanted = self
+            .secondary
+            .read()
+            .await
+            .as_ref()
+            .and_then(|stream| stream.itag)
+            .unwrap_or_else(|| self.desired_itag.load(Ordering::Acquire));
+        let (upstream, meta) = resolve_via_yt_dlp(
+            state,
+            yt_dlp_bin,
+            &self.remote_id,
+            wanted,
+            announced.as_ref().map(|meta| meta.mime.as_str()),
+        )
+        .await?;
+        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)?;
+        if announced.is_none() {
+            if let Some(itag) = upstream.itag {
+                self.desired_itag.store(itag, Ordering::Release);
+            }
+        }
         *self.secondary.write().await = Some(upstream.clone());
         if self.meta.read().await.is_none() {
             *self.meta.write().await = Some(meta);
@@ -3916,6 +4018,8 @@ async fn resolve_via_visionos(
             headers,
             expires_unix: format.expires_unix,
             itag: Some(format.itag),
+            mime: format.mime.clone(),
+            total_len,
         },
         AudioMeta {
             total_len,
@@ -4031,6 +4135,8 @@ async fn resolve_via_rustypipe(
             headers,
             expires_unix,
             itag: Some(stream.itag),
+            mime: mime.clone(),
+            total_len,
         },
         AudioMeta {
             total_len,
@@ -4103,13 +4209,39 @@ fn parse_clen_param(url: &str) -> Option<u64> {
     })
 }
 
+fn ytdlp_format_selector(wanted_itag: u32, announced_mime: Option<&str>) -> String {
+    match announced_mime {
+        Some("audio/webm") => format!("{wanted_itag}/bestaudio[ext=webm]"),
+        Some("audio/mp4") => format!("{wanted_itag}/bestaudio[ext=m4a]"),
+        _ => wanted_itag.to_string(),
+    }
+}
+
+fn ytdlp_format_itag(meta: &Value) -> Result<u32, String> {
+    meta.get("format_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "yt-dlp did not report format_id".to_string())?
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "yt-dlp reported a non-numeric format_id".to_string())
+}
+
+fn ytdlp_audio_mime(meta: &Value) -> Option<&'static str> {
+    match meta.get("ext").and_then(Value::as_str) {
+        Some("m4a") => Some("audio/mp4"),
+        Some("webm") => Some("audio/webm"),
+        _ => None,
+    }
+}
+
 async fn resolve_via_yt_dlp(
     state: &AppState,
     yt_dlp_bin: &Path,
     remote_id: &str,
     wanted_itag: u32,
+    announced_mime: Option<&str>,
 ) -> Result<(UpstreamStream, AudioMeta), String> {
-    let format_sel = wanted_itag.to_string();
+    let format_sel = ytdlp_format_selector(wanted_itag, announced_mime);
     let mut cmd = tokio::process::Command::new(yt_dlp_bin);
     cmd.args([
         "--extractor-args",
@@ -4140,16 +4272,14 @@ async fn resolve_via_yt_dlp(
     let url = meta
         .get("url")
         .and_then(Value::as_str)
-        .filter(|u| url_scheme_ok(u))
+        .filter(|u| valid_visionos_audio_url(u).is_some())
         .ok_or_else(|| "yt-dlp output had no direct stream URL".to_string())?
         .to_string();
     let headers = header_map_from_ytdlp(&meta);
-    let mime = match meta.get("ext").and_then(Value::as_str).unwrap_or("") {
-        "m4a" => "audio/mp4",
-        "webm" => "audio/webm",
-        _ => "audio/mp4",
-    }
-    .to_string();
+    let format_itag = ytdlp_format_itag(&meta)?;
+    let mime = ytdlp_audio_mime(&meta)
+        .ok_or_else(|| "yt-dlp output had an unsupported audio extension".to_string())?
+        .to_string();
     let bitrate = meta
         .get("abr")
         .and_then(Value::as_f64)
@@ -4168,7 +4298,6 @@ async fn resolve_via_yt_dlp(
     let meta_len = meta
         .get("filesize")
         .and_then(Value::as_u64)
-        .or_else(|| meta.get("filesize_approx").and_then(Value::as_u64))
         .or_else(|| parse_clen_param(&url))
         .unwrap_or(0);
     let total_len = if meta_len > 0 {
@@ -4190,7 +4319,9 @@ async fn resolve_via_yt_dlp(
             url,
             headers,
             expires_unix,
-            itag: Some(wanted_itag),
+            itag: Some(format_itag),
+            mime: mime.clone(),
+            total_len,
         },
         AudioMeta {
             total_len,
@@ -4202,6 +4333,7 @@ async fn resolve_via_yt_dlp(
     ))
 }
 
+#[derive(Debug)]
 struct UpstreamRangeError {
     message: String,
     refresh: bool,
@@ -4211,6 +4343,75 @@ impl std::fmt::Display for UpstreamRangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
+}
+
+fn upstream_content_range(raw: &str) -> Option<(u64, u64, u64)> {
+    let (range, total) = raw.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    let total = total.trim().parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+
+fn upstream_mime_matches(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
+        return true;
+    };
+    content_type
+        .to_str()
+        .ok()
+        .and_then(|raw| raw.split(';').next())
+        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case(expected))
+}
+
+fn full_body_can_complete_range(
+    start: u64,
+    end: u64,
+    total: u64,
+    content_length: Option<u64>,
+) -> bool {
+    total <= AUDIO_FULL_BODY_MAX_BYTES
+        && end.checked_add(1) == Some(total)
+        && start <= end
+        && content_length == Some(total)
+}
+
+async fn read_bounded_upstream_body(
+    mut response: reqwest::Response,
+    expected: u64,
+) -> Result<Vec<u8>, UpstreamRangeError> {
+    let capacity = usize::try_from(expected).map_err(|_| UpstreamRangeError {
+        message: "tamaño de respuesta upstream inválido".to_string(),
+        refresh: true,
+    })?;
+    let mut bytes = Vec::with_capacity(capacity);
+    loop {
+        let next = response.chunk().await.map_err(|_| UpstreamRangeError {
+            message: "lectura incompleta del rango upstream".to_string(),
+            refresh: true,
+        })?;
+        let Some(chunk) = next else {
+            break;
+        };
+        if bytes.len().saturating_add(chunk.len()) > capacity {
+            return Err(UpstreamRangeError {
+                message: "la respuesta upstream excede el rango solicitado".to_string(),
+                refresh: true,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() as u64 != expected {
+        return Err(UpstreamRangeError {
+            message: format!(
+                "rango upstream incompleto: {} de {expected} bytes",
+                bytes.len()
+            ),
+            refresh: true,
+        });
+    }
+    Ok(bytes)
 }
 
 async fn fetch_upstream_range(
@@ -4239,7 +4440,7 @@ async fn fetch_upstream_range(
         refresh: false,
     })?;
     let status = response.status();
-    if status != StatusCode::PARTIAL_CONTENT {
+    if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
         return Err(UpstreamRangeError {
             message: format!(
                 "upstream respondió {} al rango {start}-{end}",
@@ -4254,33 +4455,50 @@ async fn fetch_upstream_range(
             ),
         });
     }
-    if let Some(content_range) = response
-        .headers()
-        .get(header::CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok())
-    {
-        let expected_prefix = format!("bytes {start}-");
-        if !content_range.trim_start().starts_with(&expected_prefix) {
-            return Err(UpstreamRangeError {
-                message: format!("Content-Range inesperado: {}", content_range.trim()),
-                refresh: true,
-            });
-        }
-    }
-    let bytes = response.bytes().await.map_err(|_| UpstreamRangeError {
-        message: "lectura incompleta del rango upstream".to_string(),
-        refresh: true,
-    })?;
-    if bytes.len() as u64 != expected {
+    if !upstream_mime_matches(response.headers(), &source.mime) {
         return Err(UpstreamRangeError {
-            message: format!(
-                "rango upstream incompleto: {} de {expected} bytes",
-                bytes.len()
-            ),
+            message: "upstream cambió el Content-Type del audio".to_string(),
             refresh: true,
         });
     }
-    Ok(bytes.to_vec())
+    if status == StatusCode::OK {
+        if !full_body_can_complete_range(start, end, source.total_len, response.content_length()) {
+            return Err(UpstreamRangeError {
+                message: format!(
+                    "upstream 200 no permite un rango limitado y coherente de {} bytes",
+                    source.total_len
+                ),
+                refresh: false,
+            });
+        }
+        let body = read_bounded_upstream_body(response, source.total_len).await?;
+        return Ok(body[start as usize..].to_vec());
+    }
+
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(UpstreamRangeError {
+            message: format!(
+                "upstream respondió {} al rango {start}-{end}",
+                status.as_u16()
+            ),
+            refresh: false,
+        });
+    }
+    let content_range = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| UpstreamRangeError {
+            message: "upstream 206 no devolvió Content-Range".to_string(),
+            refresh: true,
+        })?;
+    if upstream_content_range(content_range) != Some((start, end, source.total_len)) {
+        return Err(UpstreamRangeError {
+            message: format!("Content-Range inesperado: {}", content_range.trim()),
+            refresh: true,
+        });
+    }
+    read_bounded_upstream_body(response, expected).await
 }
 
 async fn fetch_primary_range(
@@ -4352,10 +4570,11 @@ async fn fetch_audio_chunk(
                 "audio[{}]: primary range {pos}-{desired_end} failed ({primary_err}); switching to yt-dlp fallback for this track",
                 track.remote_id
             );
-            track.prefer_secondary.store(true, Ordering::Release);
-            fetch_secondary_range(track, state, pos, desired_end)
+            let bytes = fetch_secondary_range(track, state, pos, desired_end)
                 .await
-                .map_err(|secondary_err| format!("{primary_err}; yt-dlp: {secondary_err}"))
+                .map_err(|secondary_err| format!("{primary_err}; yt-dlp: {secondary_err}"))?;
+            track.prefer_secondary.store(true, Ordering::Release);
+            Ok(bytes)
         }
     }
 }
@@ -5257,6 +5476,7 @@ async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
             if rp.user_auth_logout().await.is_ok() {
                 cleared.push("OAuth");
             }
+            credential::revoke_compat_credential(&compatibility_sidecar_path())?;
             if cleared.is_empty() {
                 println!("No habia sesion activa guardada.");
             } else {
@@ -5312,6 +5532,17 @@ async fn main() {
         &origin_for_addr(bind_addr),
     )
     .expect("Failed initializing bearer credential");
+    let consumer = if bind_addr.is_ipv4() && bind_addr.ip().is_loopback() {
+        let token = credential::ensure_compatible(
+            &compatibility_sidecar_path(),
+            &origin_for_addr(bind_addr),
+            generate_token,
+        )
+        .expect("Failed initializing audio-matching compatibility credential");
+        Some(token)
+    } else {
+        panic!("{COMPATIBILITY_DISABLED}");
+    };
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(12))
@@ -5327,6 +5558,7 @@ async fn main() {
     let state = Arc::new(AppState {
         rp,
         bearer_token,
+        consumer_token: Mutex::new(consumer),
         has_cookie: AtomicBool::new(has_cookie),
         has_oauth: AtomicBool::new(has_oauth),
         auth_generation: AtomicU64::new(0),
@@ -5380,7 +5612,11 @@ async fn main() {
         .route("/v1/user/playlists", get(user_playlists))
         .route("/v1/user/likes", get(user_likes))
         .route("/v1/user/subscriptions", get(user_subscriptions))
-        .with_state(state);
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            restrict_consumer,
+        ));
 
     println!(
         "ciacco-ytm-bridge {VERSION} listening on http://{bind_addr} (yt_dlp={}, botguard={botguard_available}, cookieAuth={has_cookie}, oauthAuth={has_oauth})",
@@ -5405,7 +5641,7 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(include_str!("../plugin/manifest.json")).unwrap();
         assert_eq!(manifest["id"], "yt-music");
-        assert_eq!(manifest["name"], "YT Music");
+        assert_eq!(manifest["name"], "Streaming — YouTube Music");
         assert_eq!(manifest["version"], VERSION);
         assert_eq!(manifest["runtime"], "http");
         assert_eq!(manifest["allowLocalhost"], true);
@@ -5771,6 +6007,7 @@ mod tests {
         Arc::new(AppState {
             rp,
             bearer_token: "test-token".into(),
+            consumer_token: Mutex::new(None),
             has_cookie: AtomicBool::new(false),
             has_oauth: AtomicBool::new(false),
             auth_generation: AtomicU64::new(0),
@@ -6360,13 +6597,17 @@ mod tests {
             url: primary_url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_AUDIO_ITAG),
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: data.len() as u64,
         });
         *track.secondary.write().await = Some(UpstreamStream {
             url: secondary_url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_AUDIO_ITAG),
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: data.len() as u64,
         });
 
         // Two identical concurrent requests must share the same prefix fetch.
@@ -6441,13 +6682,17 @@ mod tests {
             url: primary_url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_AUDIO_ITAG),
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: data.len() as u64,
         });
         *track.secondary.write().await = Some(UpstreamStream {
             url: secondary_url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_AUDIO_ITAG),
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: data.len() as u64,
         });
 
         let first = fetch_audio_chunk(&track, &state, 0, data.len() as u64 - 1)
@@ -6485,6 +6730,178 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn replacement_preserves_announced_format_and_ytdlp_reports_its_actual_itag() {
+        let announced = AudioMeta {
+            total_len: 4096,
+            mime: "audio/webm".into(),
+            bitrate: Some(160),
+            loudness_db: None,
+            duration_ms: Some(240_000),
+        };
+        let previous = UpstreamStream {
+            url: "https://example.test/old".into(),
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 60,
+            itag: Some(251),
+            mime: "audio/webm".into(),
+            total_len: 4096,
+        };
+        let mut replacement = previous.clone();
+        replacement.url = "https://example.test/new".into();
+        assert!(validate_primary_refresh(&previous, &announced, &replacement, &announced).is_ok());
+
+        replacement.itag = Some(250);
+        assert!(validate_primary_refresh(&previous, &announced, &replacement, &announced).is_err());
+        assert!(validate_audio_representation(Some(&announced), Some(250), &announced).is_ok());
+        let incompatible = AudioMeta {
+            mime: "audio/mp4".into(),
+            ..announced.clone()
+        };
+        assert!(
+            validate_audio_representation(Some(&announced), Some(140), &incompatible).is_err(),
+            "AAC must never be substituted for an announced Opus stream"
+        );
+        let changed_length = AudioMeta {
+            total_len: 8192,
+            ..announced
+        };
+        assert!(
+            validate_audio_representation(Some(&incompatible), Some(251), &changed_length).is_err()
+        );
+
+        assert_eq!(
+            ytdlp_format_selector(251, Some("audio/webm")),
+            "251/bestaudio[ext=webm]"
+        );
+        assert_eq!(
+            ytdlp_format_selector(140, Some("audio/mp4")),
+            "140/bestaudio[ext=m4a]"
+        );
+        let actual = json!({"format_id": "250", "ext": "webm"});
+        assert_eq!(ytdlp_format_itag(&actual), Ok(250));
+        assert_eq!(ytdlp_audio_mime(&actual), Some("audio/webm"));
+        assert!(ytdlp_format_itag(&json!({"format_id": "audio"})).is_err());
+        assert_eq!(ytdlp_audio_mime(&json!({"ext": "mp4"})), None);
+    }
+
+    #[test]
+    fn upstream_range_headers_and_full_body_limits_are_checked() {
+        assert_eq!(
+            upstream_content_range("bytes 10-19/100"),
+            Some((10, 19, 100))
+        );
+        assert_eq!(upstream_content_range("bytes 0-100/100"), None);
+        assert_eq!(upstream_content_range("bytes 0-9/*"), None);
+        assert!(full_body_can_complete_range(64, 1023, 1024, Some(1024)));
+        assert!(!full_body_can_complete_range(64, 1022, 1024, Some(1024)));
+        assert!(!full_body_can_complete_range(0, 1023, 1024, None));
+        assert!(!full_body_can_complete_range(
+            0,
+            AUDIO_FULL_BODY_MAX_BYTES,
+            AUDIO_FULL_BODY_MAX_BYTES + 1,
+            Some(AUDIO_FULL_BODY_MAX_BYTES + 1)
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "audio/webm; codecs=opus".parse().unwrap(),
+        );
+        assert!(upstream_mime_matches(&headers, "audio/webm"));
+        assert!(!upstream_mime_matches(&headers, "audio/mp4"));
+    }
+
+    async fn spawn_full_body_server(
+        data: Arc<Vec<u8>>,
+        declared_len: Option<u64>,
+        mime: &'static str,
+    ) -> String {
+        let app = Router::new().route(
+            "/audio",
+            get(move |headers: HeaderMap| {
+                let data = Arc::clone(&data);
+                async move {
+                    assert!(headers.contains_key(header::RANGE));
+                    let mut builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime);
+                    if let Some(length) = declared_len {
+                        builder = builder.header(header::CONTENT_LENGTH, length);
+                    }
+                    builder.body(Body::from(data.as_ref().clone())).unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}/audio")
+    }
+
+    #[tokio::test]
+    async fn bounded_full_body_can_satisfy_only_a_compatible_suffix_range() {
+        let data: Arc<Vec<u8>> = Arc::new((0..4096).map(|idx| (idx % 251) as u8).collect());
+        let url =
+            spawn_full_body_server(Arc::clone(&data), Some(data.len() as u64), "audio/mp4").await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let source = UpstreamStream {
+            url,
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 3600,
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: data.len() as u64,
+        };
+        let bytes = fetch_upstream_range(&http, &source, 137, data.len() as u64 - 1)
+            .await
+            .unwrap();
+        assert_eq!(bytes, data[137..]);
+
+        let suffix = fetch_upstream_range(&http, &source, 0, data.len() as u64 - 2)
+            .await
+            .unwrap_err();
+        assert!(!suffix.refresh);
+        assert!(suffix.message.contains("200"));
+        let wrong_type = UpstreamStream {
+            mime: "audio/webm".into(),
+            ..source
+        };
+        let wrong_type = fetch_upstream_range(&http, &wrong_type, 0, data.len() as u64 - 1)
+            .await
+            .unwrap_err();
+        assert!(wrong_type.message.contains("Content-Type"));
+    }
+
+    #[tokio::test]
+    async fn oversized_full_body_is_rejected_before_downloading_it() {
+        let data: Arc<Vec<u8>> = Arc::new(vec![42; (AUDIO_FULL_BODY_MAX_BYTES + 1) as usize]);
+        let total = data.len() as u64;
+        let url = spawn_full_body_server(data, Some(total), "audio/mp4").await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let source = UpstreamStream {
+            url,
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 3600,
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: total,
+        };
+        let err = fetch_upstream_range(&http, &source, 137, total - 1)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("200"));
+    }
+
     #[tokio::test]
     async fn upstream_forbidden_range_is_marked_for_url_refresh() {
         let data: Arc<Vec<u8>> = Arc::new(vec![7u8; 2048]);
@@ -6497,7 +6914,9 @@ mod tests {
             url,
             headers: HashMap::new(),
             expires_unix: now_unix() + 3600,
-            itag: Some(PREFERRED_AUDIO_ITAG),
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: data.len() as u64,
         };
         let err = fetch_upstream_range(&http, &source, 1024, 2047)
             .await

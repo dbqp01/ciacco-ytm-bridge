@@ -1,0 +1,115 @@
+# Streaming y proveedores externos
+
+## Decisión de arquitectura
+
+Ciacco es la aplicación multiproveedor. **Streaming** es una categoría de fuentes,
+no una afirmación de que una pista proceda de un proveedor distinto del real.
+YouTube Music debe seguir identificándose como origen del catálogo y del audio,
+incluido cuando otro conector lo utilice mediante una coincidencia explícita.
+
+El objetivo de inscripción unificada es un facade de **descubrimiento, cuentas e
+importación**, no un resolvedor global que mezcle fuentes silenciosamente.
+No se debe centralizar en ese facade el acceso a las sesiones de todos los servicios.
+
+## Límites que ya existen
+
+- Cada plugin publica sus propias capacidades. Un facade no hereda por nombre las
+  capacidades de otros plugins instalados.
+- Las URIs persistentes contienen el ID del plugin que resuelve la reproducción.
+- El modelo actual de autenticación representa una única sesión por plugin. No
+  expresa cuentas independientes para Apple, Spotify, Qobuz, etc. detrás de una
+  misma tarjeta sin ambigüedad.
+- El supervisor gestiona un servicio por plugin. Un paquete compuesto necesita un
+  manager que supervise correctamente a todos sus hijos y sus artefactos sean
+  versionados y verificados antes de la instalación.
+- La importación es ya paginada y acepta progreso parcial. NDJSON, por sí solo,
+  no hace las escrituras transaccionales ni reanudables.
+
+Consecuencia: no se sustituye el modelo actual por un “plugin universal” que
+pretenda cubrir esas limitaciones ocultando la fuente o el estado parcial.
+
+## Fases de implementación
+
+### 1. Compatibilidad y aislamiento de YouTube Music
+
+Mantener el ID público actual `yt-music` para consumidores actuales y ofrecer un
+adaptador local de compatibilidad para `ytm-bridge`. No copiar la credencial de
+gestión del core a un consumidor secundario.
+
+La credencial de compatibilidad debe ser independiente y limitarse a catálogo y
+audio necesarios para la coincidencia. No debe poder consultar biblioteca,
+iniciar login, importar cookies ni cerrar la sesión de Google. La salida de la
+sesión revoca o retira las credenciales auxiliares asociadas, según su contrato.
+
+`plugin://yt-music/...`, los datos del core y el nombre técnico del ejecutable no
+deben cambiarse como ejercicio de branding. El texto visible sí puede presentarse
+como **Streaming — YouTube Music**, preservando la atribución de la fuente.
+
+### 2. Módulos comunes, sin un binario universal
+
+Reutilizar `ciacco-provider-kit` y el bridge externo para:
+
+- Iteración y cancelación de páginas.
+- IDs estables y deduplicación conservadora.
+- Errores tipados, `retryable` y `retryAfterMs`.
+- Rangos HTTP y validación de longitud.
+- Sesión y caché privadas por proveedor.
+- Fixtures y pruebas de compatibilidad.
+
+Las repeticiones deliberadas de una canción en una playlist no son errores de
+paginación: se conservan su orden y ocurrencias. La coincidencia entre servicios
+es una elección explícita y devuelve la procedencia efectiva del audio.
+
+### 3. Descubrimiento agrupado en el catálogo
+
+Mostrar los conectores existentes bajo **Streaming**, conservando una tarjeta,
+manifiesto, proceso y sesión por proveedor. Una instalación por lote debe revisar
+todas las licencias, orígenes y hashes. Un fallo parcial se muestra como parcial;
+no se desinstala silenciosamente lo que ya estaba funcionando.
+
+Esta fase no requiere un agregador de reproducción y no atribuye a YouTube Music
+la capacidad de importar desde servicios que no implementan esa función.
+
+### 4. Facade de inscripción e importación con contrato v2
+
+Mantener v1 intacta y negociar una extensión pequeña. El facade no descarga
+componentes de manera implícita fuera del registro de Ciacco.
+
+Contrato mínimo:
+
+- `providerId` y `accountId` local estable, no secreto; nunca funciona como Bearer.
+- Estado de conexión, permisos de importación y salud por proveedor y cuenta.
+- Descriptores estáticos de componentes: ejecutable, versión, hashes, licencia.
+- Job de importación con `cursor`, `limit`, `nextCursor`, `complete`, `revision`
+  y origen estable `(providerId, remoteId)`.
+- Aplicación por lotes transaccionales en el core, cuando el contrato v2 exista.
+- Reanudación idempotente y orden estable. Nunca escribir mdb desde un plugin.
+- Reconciliación destructiva solo tras una sincronización completa y consentimiento
+  explícito; un lote o una página no constituye un inventario autoritativo.
+
+El core puede seguir encargado de persistencia, reproducción y administración de
+plugins. No necesita conocer APIs de cada proveedor ni ejecutar un resolvedor
+universal. Los motores frágiles permanecen en procesos sustituibles externos.
+
+## Durabilidad y límites del “blindaje”
+
+La separación de procesos, licencias y actualizaciones reduce acoplamiento y
+superficie de daño; no garantiza inmunidad frente a bloqueos, cambios de YouTube,
+reclamaciones legales o indisponibilidad de una cuenta.
+
+Prioridades técnicas:
+
+- Preferir helpers entregados junto al servicio y verificados por Ciacco. La
+  ejecución mediante `PATH` debe ser una opción explícita, no confianza implícita.
+- Redactar errores de upstream antes de propagarlos a logs o diagnósticos.
+- No incluir tokens, cookies, URLs firmadas ni cachés privadas en soporte/reportes.
+- Identificar componentes, fuentes y licencias por artefacto; firmar releases y
+  fijar revisiones de dependencias además de versiones o hashes de paquetes.
+- Exponer `unavailable`, `authRequired`, `rateLimited`, `incomplete` y
+  `engineChanged` como estados, sin convertir todos en un error intenso de audio.
+- Probar parsing, migraciones, rangos y contratos con fixtures sin credenciales.
+  Las pruebas reales contra cada proveedor son una fase separada y no silenciosa.
+
+No se debe presentar como durabilidad la evasión de controles de una plataforma.
+La supervivencia práctica consiste en admitir indisponibilidad, conservar los datos
+locales y poder sustituir un motor sin perder biblioteca, sesiones ni identidades.
