@@ -5,11 +5,9 @@
 //! is replaced with a newly generated token. Invalid, foreign, oversized, or
 //! symlinked files are rejected and left untouched rather than clobbered.
 //!
-//! Initial publication uses an atomic, no-clobber hard link. Unix replacement
-//! is an atomic rename. Windows cannot rename over an existing file, so it uses
-//! a same-directory backup plus restore-on-error; there is a brief replacement
-//! window between those two renames. Temporary and backup files never move
-//! outside the private credential directory.
+//! Initial publication uses an atomic, no-clobber hard link. Replacement uses
+//! a same-directory rename, retaining the existing file on failure. Temporary
+//! files never move outside the private credential directory.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -175,15 +173,11 @@ struct ManagementReference {
 }
 
 fn read_management_key(path: &Path) -> Result<Option<()>, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("No se pudo inspeccionar", path, error)),
+    let Some(bytes) = read_bounded_credential_file(path)? else {
+        return Ok(None);
     };
-    validate_file_metadata(path, &metadata)?;
-    let bytes = fs::read(path).map_err(|error| io_error("No se pudo leer", path, error))?;
     let reference: ManagementReference = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("La referencia {} no es válida: {error}", path.display()))?;
+        .map_err(|_| format!("Invalid management reference {}", path.display()))?;
     if reference.source_plugin != "yt-music" {
         return Err(format!(
             "La referencia {} pertenece a otro plugin",
@@ -210,41 +204,11 @@ struct StoredCredential {
 }
 
 fn read_credential(path: &Path) -> Result<Option<Credential>, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("No se pudo inspeccionar", path, error)),
+    let Some(bytes) = read_bounded_credential_file(path)? else {
+        return Ok(None);
     };
-    validate_file_metadata(path, &metadata)?;
-
-    let file = File::open(path).map_err(|error| io_error("No se pudo abrir", path, error))?;
-    let opened_metadata = file
-        .metadata()
-        .map_err(|error| io_error("No se pudo inspeccionar", path, error))?;
-    validate_file_metadata(path, &opened_metadata)?;
-    let mut bytes = Vec::with_capacity(opened_metadata.len() as usize);
-    file.take(MAX_SIDECAR_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| io_error("No se pudo leer", path, error))?;
-    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
-        return Err(format!(
-            "El sidecar {} supera el límite de 16 KiB",
-            path.display()
-        ));
-    }
-    if fs::symlink_metadata(path)
-        .map_err(|error| io_error("No se pudo reinspeccionar", path, error))?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(format!(
-            "El sidecar {} no puede ser un enlace",
-            path.display()
-        ));
-    }
-
     let stored: StoredCredential = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("El sidecar {} no es válido: {error}", path.display()))?;
+        .map_err(|_| format!("Invalid sidecar {}", path.display()))?;
     if stored.plugin_id != COMPAT_PLUGIN_ID {
         return Err(format!(
             "El sidecar {} pertenece a otro plugin",
@@ -259,6 +223,34 @@ fn read_credential(path: &Path) -> Result<Option<Credential>, String> {
         origin: stored.origin,
         token: stored.token,
     }))
+}
+
+pub(crate) fn read_bounded_credential_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("Cannot inspect", path, error)),
+    };
+    validate_file_metadata(path, &metadata)?;
+    let file = File::open(path).map_err(|error| io_error("Cannot open", path, error))?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|error| io_error("Cannot inspect", path, error))?;
+    validate_file_metadata(path, &opened_metadata)?;
+    let mut bytes = Vec::with_capacity(opened_metadata.len() as usize);
+    file.take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error("Cannot read", path, error))?;
+    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(format!(
+            "Sidecar {} exceeds the 16 KiB limit",
+            path.display()
+        ));
+    }
+    let final_metadata =
+        fs::symlink_metadata(path).map_err(|error| io_error("Cannot re-inspect", path, error))?;
+    validate_file_metadata(path, &final_metadata)?;
+    Ok(Some(bytes))
 }
 
 fn validate_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
@@ -277,7 +269,7 @@ fn validate_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<(), St
     Ok(())
 }
 
-fn validate_origin(origin: &str) -> Result<(), String> {
+pub(crate) fn validate_origin(origin: &str) -> Result<(), String> {
     let Some(port) = origin
         .strip_prefix("http://127.0.0.1:")
         .or_else(|| origin.strip_prefix("http://[::1]:"))
@@ -322,6 +314,10 @@ fn create_private_parent(path: &Path) -> Result<(), String> {
     else {
         return Ok(());
     };
+    create_private_dir(parent)
+}
+
+pub(crate) fn create_private_dir(parent: &Path) -> Result<(), String> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -340,9 +336,10 @@ struct PrivateTemp {
 
 impl PrivateTemp {
     fn create(destination: &Path, credential: &Credential) -> io::Result<Self> {
-        let temporary = Self {
-            path: unused_sibling(destination, "tmp")?,
-        };
+        Self::create_at_path(unused_sibling(destination, "tmp")?, credential)
+    }
+
+    fn create_at_path(path: PathBuf, credential: &Credential) -> io::Result<Self> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -350,7 +347,11 @@ impl PrivateTemp {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let result = options.open(&temporary.path).and_then(|mut file| {
+        // Arm cleanup only after create_new succeeds: another process may have
+        // claimed the candidate since unused_sibling inspected it.
+        let mut file = options.open(&path)?;
+        let temporary = Self { path };
+        let result = (|| {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -365,7 +366,8 @@ impl PrivateTemp {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             file.write_all(&bytes)?;
             file.sync_all()
-        });
+        })();
+        drop(file);
         result.map(|()| temporary)
     }
 
@@ -375,26 +377,8 @@ impl PrivateTemp {
         fs::hard_link(&self.path, destination)
     }
 
-    #[cfg(not(windows))]
     fn publish_replace(self, destination: &Path) -> io::Result<()> {
         fs::rename(&self.path, destination)
-    }
-
-    #[cfg(windows)]
-    fn publish_replace(self, destination: &Path) -> io::Result<()> {
-        let backup = unused_sibling(destination, "backup")?;
-        fs::rename(destination, &backup)?;
-        if let Err(error) = fs::rename(&self.path, destination) {
-            let restoration = fs::rename(&backup, destination);
-            return match restoration {
-                Ok(()) => Err(error),
-                Err(restore) => Err(io::Error::new(
-                    restore.kind(),
-                    format!("replacement failed: {error}; restoration failed: {restore}"),
-                )),
-            };
-        }
-        fs::remove_file(backup)
     }
 }
 
@@ -553,6 +537,32 @@ mod tests {
         ] {
             assert!(validate_origin(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn collision_does_not_delete_another_temporary_file() {
+        let directory = TestDir::new();
+        let path = directory.sidecar();
+        fs::write(&path, b"existing bytes").unwrap();
+        let result = PrivateTemp::create_at_path(
+            path.clone(),
+            &Credential {
+                origin: ORIGIN.into(),
+                token: token('a'),
+            },
+        );
+        assert!(matches!(result, Err(ref err) if err.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(&path).unwrap(), b"existing bytes");
+    }
+
+    #[test]
+    fn oversized_management_reference_is_preserved() {
+        let directory = TestDir::new();
+        let path = directory.sidecar().with_file_name(".source");
+        let bytes = vec![b'x'; MAX_SIDECAR_BYTES as usize + 1];
+        fs::write(&path, &bytes).unwrap();
+        assert!(ensure_management_key(&directory.sidecar()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

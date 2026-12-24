@@ -60,6 +60,8 @@ const AUDIO_CHUNK_BYTES: u64 = 256 * 1024;
 const AUDIO_PREFIX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_FULL_BODY_MAX_BYTES: u64 = 1024 * 1024;
 const AUDIO_TRACK_CACHE_CAP: usize = 8;
+const AUDIO_RANGE_CONCURRENCY: usize = 4;
+const AUDIO_RESOLUTION_BACKOFF: Duration = Duration::from_secs(2);
 const PREFERRED_AUDIO_ITAG: u32 = 251;
 const FALLBACK_AUDIO_ITAG: u32 = 140;
 const PAGE_CACHE_CAP: usize = 256;
@@ -286,10 +288,60 @@ struct ProxyTrack {
     meta: AsyncRwLock<Option<AudioMeta>>,
     primary: AsyncRwLock<Option<UpstreamStream>>,
     secondary: AsyncRwLock<Option<UpstreamStream>>,
-    primary_resolve: AsyncMutex<()>,
-    secondary_resolve: AsyncMutex<()>,
+    // Serialize metadata publication across both representations, not audio GETs.
+    // Otherwise a concurrent fallback can overwrite the announced format.
+    resolve: AsyncMutex<()>,
+    primary_failure: AudioRetryGate,
+    secondary_failure: AudioRetryGate,
+    rate_limit: AudioRetryGate,
+    range_slots: tokio::sync::Semaphore,
     cache: AsyncMutex<PrefixCache>,
     prefix_fill: AsyncMutex<()>,
+}
+
+struct AudioRetryFailure {
+    error: ApiError,
+    until: Instant,
+}
+
+#[derive(Default)]
+struct AudioRetryGate(Mutex<Option<AudioRetryFailure>>);
+
+impl AudioRetryGate {
+    fn check(&self) -> Result<(), ApiError> {
+        let mut failure = self.0.lock().unwrap();
+        if let Some(previous) = failure.as_ref() {
+            if let Some(remaining) = previous.until.checked_duration_since(Instant::now()) {
+                if previous.error.status == StatusCode::TOO_MANY_REQUESTS {
+                    let ms = remaining
+                        .as_millis()
+                        .saturating_add(1)
+                        .min(u64::MAX as u128) as u64;
+                    return Err(ApiError::rate_limited(ms));
+                }
+                return Err(previous.error.clone());
+            }
+        }
+        *failure = None;
+        Ok(())
+    }
+
+    fn remember(&self, error: &ApiError, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let until = Instant::now() + delay;
+        let mut failure = self.0.lock().unwrap();
+        if failure
+            .as_ref()
+            .is_none_or(|previous| previous.until < until)
+        {
+            *failure = Some(AudioRetryFailure {
+                error: error.clone(),
+                until,
+            });
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -637,10 +689,10 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn compatibility_sidecar_path() -> PathBuf {
-    resolve_plugin_data_dir()
+fn compatibility_sidecar_path() -> Result<PathBuf, String> {
+    Ok(resolve_plugin_data_dir()?
         .join(credential::COMPAT_PLUGIN_ID)
-        .join("sidecar.json")
+        .join("sidecar.json"))
 }
 
 fn revoke_compatibility_access(state: &AppState) -> Result<(), String> {
@@ -651,7 +703,7 @@ fn revoke_compatibility_access(state: &AppState) -> Result<(), String> {
         .take()
         .is_some();
     if revoked {
-        credential::revoke_compat_credential(&compatibility_sidecar_path())?;
+        credential::revoke_compat_credential(&compatibility_sidecar_path()?)?;
     }
     Ok(())
 }
@@ -2228,21 +2280,50 @@ async fn auth_logout(
 }
 
 async fn collect_home_paginator<T: FromYtItem + Send>(
-    rp: &RustyPipe,
+    state: &AppState,
+    generation: u64,
     first: Paginator<T>,
     limit: usize,
     budget: Duration,
-) -> Vec<T> {
+) -> (Vec<T>, Option<ApiError>) {
+    collect_home_paginator_with(
+        first,
+        limit,
+        budget,
+        || state.auth_generation.load(Ordering::Acquire) == generation,
+        |cursor| async move { fetch_continuation::<T>(&state.rp, &cursor).await },
+    )
+    .await
+}
+
+async fn collect_home_paginator_with<T, F, Fut>(
+    first: Paginator<T>,
+    limit: usize,
+    budget: Duration,
+    mut current: impl FnMut() -> bool,
+    mut fetch: F,
+) -> (Vec<T>, Option<ApiError>)
+where
+    F: FnMut(PageCursor) -> Fut,
+    Fut: Future<Output = Result<Paginator<T>, rustypipe::error::Error>>,
+{
     let started = Instant::now();
     let mut items = first.items;
     let mut ctoken = first.ctoken;
     let mut visitor = first.visitor_data;
     let endpoint = first.endpoint;
+    let mut seen = std::collections::HashSet::new();
+    let mut failure = None;
     while items.len() < limit {
+        if !current() {
+            return (Vec::new(), Some(ApiError::auth_unavailable()));
+        }
         let Some(token) = ctoken.take() else {
             break;
         };
-        if started.elapsed() >= budget {
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() || !seen.insert(token.clone()) {
+            failure = Some(ApiError::upstream_unavailable());
             break;
         }
         let cursor = PageCursor {
@@ -2251,56 +2332,85 @@ async fn collect_home_paginator<T: FromYtItem + Send>(
             visitor_data: visitor.clone(),
             authenticated: true,
         };
-        match fetch_continuation::<T>(rp, &cursor).await {
-            Ok(page) => {
+        match tokio::time::timeout(remaining, fetch(cursor)).await {
+            Ok(Ok(page)) => {
+                if page.ctoken.as_ref().is_some_and(|next| seen.contains(next)) {
+                    failure = Some(ApiError::upstream_unavailable());
+                    break;
+                }
                 items.extend(page.items);
                 ctoken = page.ctoken;
                 if page.visitor_data.is_some() {
                     visitor = page.visitor_data;
                 }
             }
-            Err(err) => {
-                eprintln!("home library continuation failed: {err}");
+            Ok(Err(err)) => {
+                failure = Some(account_error(err));
+                break;
+            }
+            Err(_) => {
+                failure = Some(ApiError::upstream_unavailable());
                 break;
             }
         }
     }
+    if !current() {
+        return (Vec::new(), Some(ApiError::auth_unavailable()));
+    }
     items.truncate(limit);
-    items
+    (items, failure)
 }
 
-async fn fetch_music_home_shelves(state: &Arc<AppState>, guest_only: bool) -> Vec<PluginHomeShelf> {
-    let query = home_catalog_query(&state.rp, guest_only);
-    let visitor = match query.get_visitor_data(false).await {
-        Ok(value) if !value.is_empty() => value,
-        _ => visionos_visitor_data(state).await.unwrap_or_default(),
-    };
-    let user_agent = state
-        .rp
-        .query()
-        .user_agent(ClientType::DesktopMusic)
-        .into_owned();
-    let body = json!({
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": WEB_REMIX_CLIENT_VERSION,
-                "platform": "DESKTOP",
-                "originalUrl": "https://music.youtube.com/",
-                "hl": "es",
-                "gl": "US",
-                "visitorData": &visitor,
-            },
-            "request": { "useSsl": true },
-        },
-        "browseId": "FEmusic_home",
-    });
-    let cookie = if !guest_only && state.has_cookie() {
-        cookie_header_from_netscape(state)
-    } else {
-        None
-    };
+async fn fetch_music_home_shelves(
+    state: &Arc<AppState>,
+    guest_only: bool,
+) -> Result<Vec<PluginHomeShelf>, ApiError> {
     let payload = tokio::time::timeout(MUSIC_HOME_TIMEOUT, async {
+        let query = home_catalog_query(&state.rp, guest_only);
+        let visitor = match query.get_visitor_data(false).await {
+            Ok(value) if !value.is_empty() => value,
+            result => {
+                if let Err(error) = result {
+                    let error = guest_error(error);
+                    if error.code == api_error::ApiErrorCode::RateLimited {
+                        return Err(error);
+                    }
+                }
+                match visionos_visitor_data(state).await {
+                    Ok(visitor) => visitor,
+                    Err(error) if error.code == api_error::ApiErrorCode::RateLimited => {
+                        return Err(error)
+                    }
+                    Err(_) => String::new(),
+                }
+            }
+        };
+        let user_agent = state
+            .rp
+            .query()
+            .user_agent(ClientType::DesktopMusic)
+            .into_owned();
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": WEB_REMIX_CLIENT_VERSION,
+                    "platform": "DESKTOP",
+                    "originalUrl": "https://music.youtube.com/",
+                    "hl": "es",
+                    "gl": "US",
+                    "visitorData": &visitor,
+                },
+                "request": { "useSsl": true },
+            },
+            "browseId": "FEmusic_home",
+        });
+        let cookie = if !guest_only && state.has_cookie() {
+            cookie_header_from_netscape(state)
+        } else {
+            None
+        };
+        let context = upstream_context(cookie.is_some());
         let mut request = state
             .http
             .post(MUSIC_HOME_URL)
@@ -2316,19 +2426,27 @@ async fn fetch_music_home_shelves(state: &Arc<AppState>, guest_only: bool) -> Ve
                 .header(header::COOKIE, cookie)
                 .header("X-Goog-AuthUser", "0");
         }
-        let response = request.json(&body).send().await.ok()?;
+        let response = request
+            .json(&body)
+            .send()
+            .await
+            .map_err(ApiError::bad_gateway)?;
         if !response.status().is_success() {
             eprintln!("music home returned HTTP {}", response.status().as_u16());
-            return None;
+            return Err(ApiError::from_upstream_status(
+                response.status(),
+                response.headers(),
+                context,
+            ));
         }
-        response.json::<Value>().await.ok()
+        response
+            .json::<Value>()
+            .await
+            .map_err(ApiError::bad_gateway)
     })
-    .await;
-    let payload = match payload {
-        Ok(Some(payload)) => payload,
-        _ => return Vec::new(),
-    };
-    parse_music_home_shelves(state, &payload)
+    .await
+    .map_err(ApiError::bad_gateway)??;
+    Ok(parse_music_home_shelves(state, &payload))
 }
 
 async fn home_track_rows(
@@ -2383,20 +2501,40 @@ async fn recommendation_shelf(
     seed_id: Option<String>,
     authenticated: bool,
     enrichment_budget: HomeEnrichmentBudget,
-) -> Option<PluginHomeShelf> {
-    let seed_id = seed_id?;
+) -> Result<Option<PluginHomeShelf>, ApiError> {
     let query = if authenticated {
         state.rp.query().authenticated()
     } else {
         state.rp.query().unauthenticated()
     };
-    let radio = tokio::time::timeout(
-        HOME_RADIO_TIMEOUT,
-        query.music_radio_track(seed_id.as_str()),
+    recommendation_shelf_with(
+        state,
+        seed_id,
+        authenticated,
+        enrichment_budget,
+        |seed| async move { query.music_radio_track(seed.as_str()).await },
     )
     .await
-    .ok()?
-    .ok()?;
+}
+
+async fn recommendation_shelf_with<F, Fut>(
+    state: &Arc<AppState>,
+    seed_id: Option<String>,
+    authenticated: bool,
+    enrichment_budget: HomeEnrichmentBudget,
+    fetch_radio: F,
+) -> Result<Option<PluginHomeShelf>, ApiError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<Paginator<TrackItem>, rustypipe::error::Error>>,
+{
+    let Some(seed_id) = seed_id else {
+        return Ok(None);
+    };
+    let radio = tokio::time::timeout(HOME_RADIO_TIMEOUT, fetch_radio(seed_id.clone()))
+        .await
+        .map_err(ApiError::bad_gateway)?
+        .map_err(|err| ApiError::from_rustypipe(err, upstream_context(authenticated)))?;
     let mut seen = std::collections::HashSet::new();
     seen.insert(seed_id);
     let tracks: Vec<TrackItem> = radio
@@ -2406,19 +2544,19 @@ async fn recommendation_shelf(
         .take(HOME_RADIO_LIMIT)
         .collect();
     if tracks.is_empty() {
-        return None;
+        return Ok(None);
     }
     let rows = home_track_rows(state, tracks, enrichment_budget).await;
     if rows.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(PluginHomeShelf {
+    Ok(Some(PluginHomeShelf {
         id: "for-you".into(),
         title: "Para ti".into(),
         subtitle: "Recomendaciones de YouTube Music".into(),
         items: rows.into_iter().map(PluginSearchItem::Track).collect(),
         library: false,
-    })
+    }))
 }
 
 async fn home(
@@ -2431,7 +2569,9 @@ async fn home(
     }
     let generation = state.auth_generation.load(Ordering::Acquire);
     let prepared = build_home(Arc::clone(&state), false).await?;
-    if !home_cache_put(&state, &prepared.feed, generation) {
+    if state.auth_generation.load(Ordering::Acquire) != generation
+        || (prepared.cacheable && !home_cache_put(&state, &prepared.feed, generation))
+    {
         return Err(ApiError::auth_unavailable());
     }
     Ok(Json(prepared.feed))
@@ -2447,6 +2587,7 @@ fn home_catalog_query(rp: &RustyPipe, guest_only: bool) -> rustypipe::client::Ru
 }
 
 async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHome, ApiError> {
+    let generation = state.auth_generation.load(Ordering::Acquire);
     let rp = state.rp.clone();
     let has_cookie = !guest_only && state.has_cookie();
     let charts_query = home_catalog_query(&rp, guest_only);
@@ -2478,12 +2619,18 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
         auth_queries,
         fetch_music_home_shelves(&state, guest_only),
     );
+    if state.auth_generation.load(Ordering::Acquire) != generation {
+        return Err(ApiError::auth_unavailable());
+    }
+    let (music_home_shelves, mut first_error) = match music_home_shelves {
+        Ok(shelves) => (shelves, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     // Limit only optional details, never the native or fallback shelf fetches.
     let enrichment_budget = HomeEnrichmentBudget::new(HOME_ENRICHMENT_BUDGET);
     // No preview if a fallback must still fetch and place a recommendation shelf.
     let mut deferred = (guest_only && !music_home_shelves.is_empty()).then(Vec::new);
     let mut discovery_shelves = Vec::new();
-    let mut first_error: Option<ApiError> = None;
     let mut guest_seed: Option<String> = None;
     let mut first_new_album_id: Option<String> = None;
 
@@ -2555,7 +2702,13 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
                 });
             }
         }
-        Err(err) => first_error = Some(guest_error(err)),
+        Err(err) => {
+            let error = guest_error(err);
+            first_error = Some(match first_error.take() {
+                Some(old) => old.prefer_specific(error),
+                None => error,
+            });
+        }
     }
 
     match new_albums {
@@ -2632,44 +2785,107 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
         subscription_feed,
     )) = auth_results
     {
-        let (saved_album_items, saved_playlist_items, saved_track_items, saved_artist_items) = tokio::join!(
+        let saved_albums = saved_albums.map_err(account_error);
+        let saved_playlists = saved_playlists.map_err(account_error);
+        let saved_tracks = saved_tracks.map_err(account_error);
+        let saved_artists = saved_artists.map_err(account_error);
+        let history = history.map_err(account_error);
+        let subscription_feed = subscription_feed.map_err(account_error);
+        for error in [
+            saved_albums.as_ref().err(),
+            saved_playlists.as_ref().err(),
+            saved_tracks.as_ref().err(),
+            saved_artists.as_ref().err(),
+            history.as_ref().err(),
+            subscription_feed.as_ref().err(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            first_error = Some(match first_error.take() {
+                Some(old) => old.prefer_specific(error.clone()),
+                None => error.clone(),
+            });
+        }
+        let (
+            (saved_album_items, album_error),
+            (saved_playlist_items, playlist_error),
+            (saved_track_items, track_error),
+            (saved_artist_items, artist_error),
+        ) = tokio::join!(
             async {
                 match saved_albums {
                     Ok(page) => {
-                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
-                            .await
+                        collect_home_paginator(
+                            &state,
+                            generation,
+                            page,
+                            LIBRARY_SHELF_LIMIT,
+                            LIBRARY_SHELF_BUDGET,
+                        )
+                        .await
                     }
-                    Err(_) => Vec::new(),
+                    Err(_) => (Vec::new(), None),
                 }
             },
             async {
                 match saved_playlists {
                     Ok(page) => {
-                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
-                            .await
+                        collect_home_paginator(
+                            &state,
+                            generation,
+                            page,
+                            LIBRARY_SHELF_LIMIT,
+                            LIBRARY_SHELF_BUDGET,
+                        )
+                        .await
                     }
-                    Err(_) => Vec::new(),
+                    Err(_) => (Vec::new(), None),
                 }
             },
             async {
                 match saved_tracks {
                     Ok(page) => {
-                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
-                            .await
+                        collect_home_paginator(
+                            &state,
+                            generation,
+                            page,
+                            LIBRARY_SHELF_LIMIT,
+                            LIBRARY_SHELF_BUDGET,
+                        )
+                        .await
                     }
-                    Err(_) => Vec::new(),
+                    Err(_) => (Vec::new(), None),
                 }
             },
             async {
                 match saved_artists {
                     Ok(page) => {
-                        collect_home_paginator(&rp, page, LIBRARY_SHELF_LIMIT, LIBRARY_SHELF_BUDGET)
-                            .await
+                        collect_home_paginator(
+                            &state,
+                            generation,
+                            page,
+                            LIBRARY_SHELF_LIMIT,
+                            LIBRARY_SHELF_BUDGET,
+                        )
+                        .await
                     }
-                    Err(_) => Vec::new(),
+                    Err(_) => (Vec::new(), None),
                 }
             },
         );
+        for error in [album_error, playlist_error, track_error, artist_error]
+            .into_iter()
+            .flatten()
+        {
+            first_error = Some(match first_error.take() {
+                Some(old) => old.prefer_specific(error),
+                None => error,
+            });
+        }
+        if state.auth_generation.load(Ordering::Acquire) != generation {
+            return Err(ApiError::auth_unavailable());
+        }
         if !saved_album_items.is_empty() {
             personal_shelves.push(PluginHomeShelf {
                 id: "user-albums".into(),
@@ -2765,26 +2981,44 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
     let mut shelves = Vec::new();
     if !music_home_shelves.is_empty() {
         shelves.extend(music_home_shelves);
-    } else {
+    } else if first_error
+        .as_ref()
+        .is_none_or(|error| error.code != api_error::ApiErrorCode::RateLimited)
+    {
         let mut recommendation_seed = history_seed.or(saved_track_seed).or(guest_seed);
         if recommendation_seed.is_none() {
             if let Some(album_id) = first_new_album_id {
-                let query = if !guest_only && state.has_session() {
+                let authenticated = !guest_only && state.has_session();
+                let query = if authenticated {
                     rp.query().authenticated()
                 } else {
                     home_catalog_query(&rp, guest_only)
                 };
-                if let Ok(Ok(album)) = tokio::time::timeout(
+                let result = tokio::time::timeout(
                     Duration::from_secs(3),
                     query.music_album(album_id.as_str()),
                 )
                 .await
-                {
-                    recommendation_seed = album.tracks.first().map(|track| track.id.clone());
+                .map_err(ApiError::bad_gateway)
+                .and_then(|result| {
+                    result.map_err(|error| {
+                        ApiError::from_rustypipe(error, upstream_context(authenticated))
+                    })
+                });
+                match result {
+                    Ok(album) => {
+                        recommendation_seed = album.tracks.first().map(|track| track.id.clone())
+                    }
+                    Err(error) => {
+                        first_error = Some(match first_error.take() {
+                            Some(old) => old.prefer_specific(error),
+                            None => error,
+                        });
+                    }
                 }
             }
         }
-        if let Some(shelf) = recommendation_shelf(
+        match recommendation_shelf(
             &state,
             recommendation_seed,
             !guest_only && state.has_session(),
@@ -2792,7 +3026,14 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
         )
         .await
         {
-            shelves.push(shelf);
+            Ok(Some(shelf)) => shelves.push(shelf),
+            Ok(None) => {}
+            Err(error) => {
+                first_error = Some(match first_error.take() {
+                    Some(old) => old.prefer_specific(error),
+                    None => error,
+                });
+            }
         }
     }
     shelves.extend(personal_shelves);
@@ -2801,16 +3042,15 @@ async fn build_home(state: Arc<AppState>, guest_only: bool) -> Result<PreparedHo
     }
     shelves.extend(discovery_shelves);
 
-    if shelves.is_empty() {
-        if let Some(error) = first_error {
-            return Err(error);
-        }
+    if state.auth_generation.load(Ordering::Acquire) != generation {
+        return Err(ApiError::auth_unavailable());
     }
-    Ok(PreparedHome {
-        feed: PluginHomeFeed { shelves },
-        deferred: deferred.unwrap_or_default(),
-        budget: enrichment_budget,
-    })
+    PreparedHome::from_sources(
+        PluginHomeFeed { shelves },
+        deferred.unwrap_or_default(),
+        enrichment_budget,
+        first_error,
+    )
 }
 
 async fn search(
@@ -3804,20 +4044,27 @@ fn local_audio_stream(
     }
 }
 
-fn audio_track_for(state: &AppState, remote_id: &str) -> Arc<ProxyTrack> {
+fn audio_track_for(state: &AppState, remote_id: &str) -> Result<Arc<ProxyTrack>, ApiError> {
     let mut map = state.audio_tracks.lock().unwrap();
     if let Some(entry) = map.get_mut(remote_id) {
         entry.last_used = Instant::now();
-        return Arc::clone(&entry.track);
+        return Ok(Arc::clone(&entry.track));
     }
     if map.len() >= AUDIO_TRACK_CACHE_CAP {
-        if let Some(oldest) = map
+        let oldest = map
             .iter()
+            // An in-flight response still owns this track, including its
+            // range permits and retry state. Eviction would duplicate them.
+            .filter(|(_, entry)| Arc::strong_count(&entry.track) == 1)
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| key.clone())
-        {
-            map.remove(&oldest);
-        }
+            .ok_or_else(|| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: api_error::ApiErrorCode::UpstreamUnavailable,
+                message: "Audio proxy is busy; retry shortly".into(),
+                retry_after_ms: Some(1_000),
+            })?;
+        map.remove(&oldest);
     }
     let track = Arc::new(ProxyTrack::new(remote_id));
     map.insert(
@@ -3827,7 +4074,7 @@ fn audio_track_for(state: &AppState, remote_id: &str) -> Arc<ProxyTrack> {
             last_used: Instant::now(),
         },
     );
-    track
+    Ok(track)
 }
 
 impl ProxyTrack {
@@ -3839,8 +4086,11 @@ impl ProxyTrack {
             meta: AsyncRwLock::new(None),
             primary: AsyncRwLock::new(None),
             secondary: AsyncRwLock::new(None),
-            primary_resolve: AsyncMutex::new(()),
-            secondary_resolve: AsyncMutex::new(()),
+            resolve: AsyncMutex::new(()),
+            primary_failure: AudioRetryGate::default(),
+            secondary_failure: AudioRetryGate::default(),
+            rate_limit: AudioRetryGate::default(),
+            range_slots: tokio::sync::Semaphore::new(AUDIO_RANGE_CONCURRENCY),
             cache: AsyncMutex::new(PrefixCache::default()),
             prefix_fill: AsyncMutex::new(()),
         }
@@ -3860,11 +4110,15 @@ impl ProxyTrack {
         if !current.is_valid() {
             return None;
         }
-        let announced = self.meta.read().await;
-        if announced
+        let announced = self.meta.read().await.clone()?;
+        let expected_itag = self
+            .primary
+            .read()
+            .await
             .as_ref()
-            .is_some_and(|announced| !current.is_compatible_with(announced))
-        {
+            .and_then(|source| source.itag)
+            .unwrap_or_else(|| self.desired_itag.load(Ordering::Acquire));
+        if !current.is_compatible_with(&announced) || current.itag != Some(expected_itag) {
             return None;
         }
         Some(current)
@@ -3874,6 +4128,33 @@ impl ProxyTrack {
         self.ready_secondary().await.is_some()
     }
 
+    fn remember_rate_limit(&self, error: &ApiError) {
+        if error.status == StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limit.remember(
+                error,
+                Duration::from_millis(error.retry_after_ms.unwrap_or(30_000).max(1)),
+            );
+        }
+    }
+
+    async fn resolve_with_backoff<T>(
+        &self,
+        source: &AudioRetryGate,
+        attempt: impl std::future::Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
+        self.rate_limit.check()?;
+        source.check()?;
+        let result = attempt.await;
+        if let Err(error) = &result {
+            if error.status == StatusCode::TOO_MANY_REQUESTS {
+                self.remember_rate_limit(error);
+            } else {
+                source.remember(error, AUDIO_RESOLUTION_BACKOFF);
+            }
+        }
+        result
+    }
+
     async fn ensure_primary(
         self: &Arc<Self>,
         state: &Arc<AppState>,
@@ -3881,35 +4162,38 @@ impl ProxyTrack {
         if let Some(ready) = self.ready_primary().await {
             return Ok(ready);
         }
-        let _guard = self.primary_resolve.lock().await;
+        let _guard = self.resolve.lock().await;
         if let Some(ready) = self.ready_primary().await {
             return Ok(ready);
         }
-        let announced = self.meta.read().await.clone();
-        let wanted = announced
-            .as_ref()
-            .map(|_| self.desired_itag.load(Ordering::Acquire));
-        let (upstream, meta) =
-            resolve_primary_with_fallback(state, &self.remote_id, wanted).await?;
-        let previous = self.primary.read().await.clone();
-        if let Some(announced) = announced.as_ref() {
-            let expected = previous.unwrap_or_else(|| UpstreamStream {
-                url: upstream.url.clone(),
-                headers: HashMap::new(),
-                expires_unix: 0,
-                itag: wanted,
-                mime: announced.mime.clone(),
-                total_len: announced.total_len,
-            });
-            validate_primary_refresh(&expected, announced, &upstream, &meta)
-                .map_err(|_| ApiError::stale_stream())?;
-        }
-        if let Some(itag) = upstream.itag {
-            self.desired_itag.store(itag, Ordering::Release);
-        }
-        *self.primary.write().await = Some(upstream.clone());
-        *self.meta.write().await = Some(meta.clone());
-        Ok((upstream, meta))
+        self.resolve_with_backoff(&self.primary_failure, async {
+            let announced = self.meta.read().await.clone();
+            let wanted = announced
+                .as_ref()
+                .map(|_| self.desired_itag.load(Ordering::Acquire));
+            let (upstream, meta) =
+                resolve_primary_with_fallback(state, &self.remote_id, wanted).await?;
+            let previous = self.primary.read().await.clone();
+            if let Some(announced) = announced.as_ref() {
+                let expected = previous.unwrap_or_else(|| UpstreamStream {
+                    url: upstream.url.clone(),
+                    headers: HashMap::new(),
+                    expires_unix: 0,
+                    itag: wanted,
+                    mime: announced.mime.clone(),
+                    total_len: announced.total_len,
+                });
+                validate_primary_refresh(&expected, announced, &upstream, &meta)
+                    .map_err(|_| ApiError::stale_stream())?;
+            }
+            if let Some(itag) = upstream.itag {
+                self.desired_itag.store(itag, Ordering::Release);
+            }
+            *self.primary.write().await = Some(upstream.clone());
+            *self.meta.write().await = Some(meta.clone());
+            Ok((upstream, meta))
+        })
+        .await
     }
 
     async fn refresh_primary(
@@ -3917,7 +4201,22 @@ impl ProxyTrack {
         state: &Arc<AppState>,
         stale_url: &str,
     ) -> Result<UpstreamStream, ApiError> {
-        let _guard = self.primary_resolve.lock().await;
+        self.refresh_primary_with(stale_url, |wanted| {
+            resolve_primary_with_fallback(state, &self.remote_id, wanted)
+        })
+        .await
+    }
+
+    async fn refresh_primary_with<F, Fut>(
+        self: &Arc<Self>,
+        stale_url: &str,
+        resolve: F,
+    ) -> Result<UpstreamStream, ApiError>
+    where
+        F: FnOnce(Option<u32>) -> Fut,
+        Fut: std::future::Future<Output = Result<(UpstreamStream, AudioMeta), ApiError>>,
+    {
+        let _guard = self.resolve.lock().await;
         if let Some(current) = self.primary.read().await.clone() {
             if current.url != stale_url && current.is_valid() {
                 return Ok(current);
@@ -3950,18 +4249,20 @@ impl ProxyTrack {
                 current.expires_unix = 0;
             }
         }
-        let (upstream, meta) =
-            resolve_primary_with_fallback(state, &self.remote_id, wanted).await?;
-        validate_primary_refresh(&previous, &announced, &upstream, &meta)
-            .map_err(|_| ApiError::stale_stream())?;
-        if upstream.url == stale_url || !upstream.is_valid() {
-            return Err(ApiError::stale_stream());
-        }
-        *self.primary.write().await = Some(upstream.clone());
-        if self.meta.read().await.is_none() {
-            *self.meta.write().await = Some(meta);
-        }
-        Ok(upstream)
+        self.resolve_with_backoff(&self.primary_failure, async {
+            let (upstream, meta) = resolve(wanted).await?;
+            validate_primary_refresh(&previous, &announced, &upstream, &meta)
+                .map_err(|_| ApiError::stale_stream())?;
+            if upstream.url == stale_url || !upstream.is_valid() {
+                return Err(ApiError::stale_stream());
+            }
+            *self.primary.write().await = Some(upstream.clone());
+            if self.meta.read().await.is_none() {
+                *self.meta.write().await = Some(meta);
+            }
+            Ok(upstream)
+        })
+        .await
     }
 
     async fn ensure_secondary(
@@ -3971,45 +4272,48 @@ impl ProxyTrack {
         if let Some(current) = self.ready_secondary().await {
             return Ok(current);
         }
-        let _guard = self.secondary_resolve.lock().await;
+        let _guard = self.resolve.lock().await;
         if let Some(current) = self.ready_secondary().await {
             return Ok(current);
         }
-        let yt_dlp_bin = state
-            .yt_dlp_bin
-            .as_ref()
-            .ok_or_else(ApiError::upstream_unavailable)?;
-        let announced = self.meta.read().await.clone();
-        let wanted = self
-            .secondary
-            .read()
-            .await
-            .as_ref()
-            .and_then(|stream| stream.itag)
-            .unwrap_or_else(|| self.desired_itag.load(Ordering::Acquire));
-        let (upstream, meta) = resolve_via_yt_dlp(
-            state,
-            yt_dlp_bin,
-            &self.remote_id,
-            wanted,
-            announced.as_ref().map(|meta| meta.mime.as_str()),
-        )
-        .await?;
-        if announced.is_some() && upstream.itag != Some(wanted) {
-            return Err(ApiError::stale_stream());
-        }
-        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)
-            .map_err(|_| ApiError::upstream_unavailable())?;
-        if announced.is_none() {
-            if let Some(itag) = upstream.itag {
-                self.desired_itag.store(itag, Ordering::Release);
+        self.resolve_with_backoff(&self.secondary_failure, async {
+            let yt_dlp_bin = state
+                .yt_dlp_bin
+                .as_ref()
+                .ok_or_else(ApiError::upstream_unavailable)?;
+            let announced = self.meta.read().await.clone();
+            let wanted = self
+                .secondary
+                .read()
+                .await
+                .as_ref()
+                .and_then(|stream| stream.itag)
+                .unwrap_or_else(|| self.desired_itag.load(Ordering::Acquire));
+            let (upstream, meta) = resolve_via_yt_dlp(
+                state,
+                yt_dlp_bin,
+                &self.remote_id,
+                wanted,
+                announced.as_ref().map(|meta| meta.mime.as_str()),
+            )
+            .await?;
+            if announced.is_some() && upstream.itag != Some(wanted) {
+                return Err(ApiError::stale_stream());
             }
-        }
-        *self.secondary.write().await = Some(upstream.clone());
-        if self.meta.read().await.is_none() {
-            *self.meta.write().await = Some(meta);
-        }
-        Ok(upstream)
+            validate_audio_representation(announced.as_ref(), upstream.itag, &meta)
+                .map_err(|_| ApiError::upstream_unavailable())?;
+            if announced.is_none() {
+                if let Some(itag) = upstream.itag {
+                    self.desired_itag.store(itag, Ordering::Release);
+                }
+            }
+            *self.secondary.write().await = Some(upstream.clone());
+            if self.meta.read().await.is_none() {
+                *self.meta.write().await = Some(meta);
+            }
+            Ok(upstream)
+        })
+        .await
     }
 
     async fn refresh_secondary(
@@ -4017,7 +4321,7 @@ impl ProxyTrack {
         state: &Arc<AppState>,
         stale_url: &str,
     ) -> Result<UpstreamStream, ApiError> {
-        let _guard = self.secondary_resolve.lock().await;
+        let _guard = self.resolve.lock().await;
         if let Some(current) = self.ready_secondary().await {
             if current.url != stale_url {
                 return Ok(current);
@@ -4029,44 +4333,47 @@ impl ProxyTrack {
                 current.expires_unix = 0;
             }
         }
-        let yt_dlp_bin = state
-            .yt_dlp_bin
-            .as_ref()
-            .ok_or_else(ApiError::upstream_unavailable)?;
-        let announced = self.meta.read().await.clone();
-        let wanted = self
-            .secondary
-            .read()
-            .await
-            .as_ref()
-            .and_then(|stream| stream.itag)
-            .unwrap_or_else(|| self.desired_itag.load(Ordering::Acquire));
-        let (upstream, meta) = resolve_via_yt_dlp(
-            state,
-            yt_dlp_bin,
-            &self.remote_id,
-            wanted,
-            announced.as_ref().map(|meta| meta.mime.as_str()),
-        )
-        .await?;
-        if upstream.url == stale_url
-            || !upstream.is_valid()
-            || (announced.is_some() && upstream.itag != Some(wanted))
-        {
-            return Err(ApiError::stale_stream());
-        }
-        validate_audio_representation(announced.as_ref(), upstream.itag, &meta)
-            .map_err(|_| ApiError::upstream_unavailable())?;
-        if announced.is_none() {
-            if let Some(itag) = upstream.itag {
-                self.desired_itag.store(itag, Ordering::Release);
+        self.resolve_with_backoff(&self.secondary_failure, async {
+            let yt_dlp_bin = state
+                .yt_dlp_bin
+                .as_ref()
+                .ok_or_else(ApiError::upstream_unavailable)?;
+            let announced = self.meta.read().await.clone();
+            let wanted = self
+                .secondary
+                .read()
+                .await
+                .as_ref()
+                .and_then(|stream| stream.itag)
+                .unwrap_or_else(|| self.desired_itag.load(Ordering::Acquire));
+            let (upstream, meta) = resolve_via_yt_dlp(
+                state,
+                yt_dlp_bin,
+                &self.remote_id,
+                wanted,
+                announced.as_ref().map(|meta| meta.mime.as_str()),
+            )
+            .await?;
+            if upstream.url == stale_url
+                || !upstream.is_valid()
+                || (announced.is_some() && upstream.itag != Some(wanted))
+            {
+                return Err(ApiError::stale_stream());
             }
-        }
-        *self.secondary.write().await = Some(upstream.clone());
-        if self.meta.read().await.is_none() {
-            *self.meta.write().await = Some(meta);
-        }
-        Ok(upstream)
+            validate_audio_representation(announced.as_ref(), upstream.itag, &meta)
+                .map_err(|_| ApiError::upstream_unavailable())?;
+            if announced.is_none() {
+                if let Some(itag) = upstream.itag {
+                    self.desired_itag.store(itag, Ordering::Release);
+                }
+            }
+            *self.secondary.write().await = Some(upstream.clone());
+            if self.meta.read().await.is_none() {
+                *self.meta.write().await = Some(meta);
+            }
+            Ok(upstream)
+        })
+        .await
     }
 }
 
@@ -4842,14 +5149,16 @@ async fn read_bounded_upstream_body(
 ) -> Result<Vec<u8>, UpstreamRangeError> {
     let capacity = usize::try_from(expected).map_err(|_| UpstreamRangeError {
         message: "tamaño de respuesta upstream inválido".to_string(),
-        refresh: true,
+        refresh: false,
         api: ApiError::upstream_unavailable(),
     })?;
     let mut bytes = Vec::with_capacity(capacity);
     loop {
         let next = response.chunk().await.map_err(|_| UpstreamRangeError {
             message: "lectura incompleta del rango upstream".to_string(),
-            refresh: true,
+            // Network errors do not prove the URL has expired. Retain its
+            // representation and let the transport retry on a later request.
+            refresh: false,
             api: ApiError::upstream_unavailable(),
         })?;
         let Some(chunk) = next else {
@@ -4858,7 +5167,7 @@ async fn read_bounded_upstream_body(
         if bytes.len().saturating_add(chunk.len()) > capacity {
             return Err(UpstreamRangeError {
                 message: "la respuesta upstream excede el rango solicitado".to_string(),
-                refresh: true,
+                refresh: false,
                 api: ApiError::upstream_unavailable(),
             });
         }
@@ -4870,7 +5179,7 @@ async fn read_bounded_upstream_body(
                 "rango upstream incompleto: {} de {expected} bytes",
                 bytes.len()
             ),
-            refresh: true,
+            refresh: false,
             api: ApiError::upstream_unavailable(),
         });
     }
@@ -5123,27 +5432,44 @@ async fn fetch_audio_chunk(
     pos: u64,
     end: u64,
 ) -> Result<Vec<u8>, ApiError> {
+    // Bound active requests per track even when a player issues many overlapping
+    // seeks. The permit drops with the request future on cancellation.
+    let _slot = track
+        .range_slots
+        .acquire()
+        .await
+        .map_err(|_| ApiError::upstream_unavailable())?;
+    track.rate_limit.check()?;
     let desired_end = end.min(pos.saturating_add(AUDIO_CHUNK_BYTES - 1));
-    if track.prefer_secondary.load(Ordering::Acquire) {
-        return fetch_secondary_range(track, state, pos, desired_end).await;
-    }
-    match fetch_primary_range(track, state, pos, desired_end).await {
-        Ok(bytes) => Ok(bytes),
-        Err(primary_err) => {
-            if state.yt_dlp_bin.is_none() || primary_err.status == StatusCode::TOO_MANY_REQUESTS {
-                return Err(primary_err);
-            }
-            eprintln!(
+    let result = if track.prefer_secondary.load(Ordering::Acquire) {
+        fetch_secondary_range(track, state, pos, desired_end).await
+    } else {
+        match fetch_primary_range(track, state, pos, desired_end).await {
+            Ok(bytes) => Ok(bytes),
+            Err(primary_err) => {
+                if state.yt_dlp_bin.is_none() || primary_err.status == StatusCode::TOO_MANY_REQUESTS
+                {
+                    Err(primary_err)
+                } else {
+                    eprintln!(
                 "audio[{}]: primary range {pos}-{desired_end} failed ({primary_err}); switching to yt-dlp fallback for this track",
                 track.remote_id
             );
-            let bytes = fetch_secondary_range(track, state, pos, desired_end)
-                .await
-                .map_err(|secondary_err| primary_err.prefer_specific(secondary_err))?;
-            track.prefer_secondary.store(true, Ordering::Release);
-            Ok(bytes)
+                    let result = fetch_secondary_range(track, state, pos, desired_end)
+                        .await
+                        .map_err(|secondary_err| primary_err.prefer_specific(secondary_err));
+                    if result.is_ok() {
+                        track.prefer_secondary.store(true, Ordering::Release);
+                    }
+                    result
+                }
+            }
         }
+    };
+    if let Err(error) = &result {
+        track.remember_rate_limit(error);
     }
+    result
 }
 
 async fn cached_audio_chunk(track: &ProxyTrack, pos: u64, end: u64) -> Option<(Bytes, u64)> {
@@ -5277,7 +5603,7 @@ async fn resolve_stream(
         )));
     }
 
-    let track = audio_track_for(&state, remote_id);
+    let track = audio_track_for(&state, remote_id)?;
     let resolved_at = Instant::now();
     let meta = resolve_track_meta(&track, &state, req.force_refresh).await?;
     eprintln!(
@@ -5626,7 +5952,7 @@ async fn serve_audio(
     check_auth(&state, &headers)?;
     let remote_id =
         sanitize_remote_id(&remote_id).ok_or_else(|| ApiError::bad_request("Invalid remoteId"))?;
-    let track = audio_track_for(&state, remote_id);
+    let track = audio_track_for(&state, remote_id)?;
     let meta = resolve_track_meta(&track, &state, false).await?;
     let total = meta.total_len;
     if total == 0 {
@@ -5714,80 +6040,74 @@ async fn serve_audio(
         .map_err(ApiError::bad_gateway)
 }
 
-fn exe_dir() -> PathBuf {
+fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn resolve_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var("YTM_BRIDGE_CACHE_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(dir);
+fn nonempty_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn path_env(key: &str) -> Option<PathBuf> {
+    nonempty_path(std::env::var_os(key))
+}
+
+fn absolute_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    nonempty_path(value).filter(|path| path.is_absolute())
+}
+
+fn resolve_cache_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = path_env("YTM_BRIDGE_CACHE_DIR") {
+        return Ok(dir);
     }
-    if let Some(dir) = std::env::var("CIACCO_PLUGIN_DATA_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(dir).join("cache");
+    if let Some(dir) = path_env("CIACCO_PLUGIN_DATA_DIR") {
+        return Ok(dir.join("cache"));
     }
-    let legacy = exe_dir().join(".rustypipe-cache");
-    #[cfg(not(windows))]
-    if !legacy.exists() {
-        // A packaged system binary may live under a read-only directory.
-        // Existing standalone sessions stay in their original location.
-        if let Some(root) = default_plugins_root() {
-            return root.join(PLUGIN_ID).join("cache");
-        }
+    if cfg!(target_os = "android") {
+        return Err("Android requires YTM_BRIDGE_CACHE_DIR or CIACCO_PLUGIN_DATA_DIR in app-private storage".into());
     }
-    legacy
+    let legacy = exe_dir().map(|dir| dir.join(".rustypipe-cache"));
+    if let Some(existing) = legacy.as_ref().filter(|path| path.exists()) {
+        // Do not relocate existing standalone sessions.
+        return Ok(existing.clone());
+    }
+    if let Some(root) = default_plugins_root() {
+        return Ok(root.join(PLUGIN_ID).join("cache"));
+    }
+    legacy.ok_or_else(|| {
+        "Set YTM_BRIDGE_CACHE_DIR: no user data or executable directory found".into()
+    })
 }
 
 fn default_plugins_root() -> Option<PathBuf> {
     #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(local).join("ciacco").join("plugins"));
-        }
+    if let Some(local) = absolute_path(std::env::var_os("LOCALAPPDATA")) {
+        return Some(local.join("ciacco").join("plugins"));
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".local").join("share"))
-        })?;
+    let base = absolute_path(std::env::var_os("XDG_DATA_HOME")).or_else(|| {
+        absolute_path(std::env::var_os("HOME")).map(|home| home.join(".local").join("share"))
+    })?;
     Some(base.join("ciacco").join("plugins"))
 }
 
 /// Plugin-owned directory shared with Ciacco's HTTP plugin host. The host
 /// discovers `<plugins-root>/<plugin-id>/sidecar.json`; `CIACCO_PLUGIN_TOKEN_DIR`
 /// overrides the root, while `YTM_BRIDGE_TOKEN_DIR` overrides this plugin's dir.
-fn resolve_plugin_data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var("YTM_BRIDGE_TOKEN_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(dir);
+fn resolve_plugin_data_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = path_env("YTM_BRIDGE_TOKEN_DIR") {
+        return Ok(dir);
     }
-    if let Some(root) = std::env::var("CIACCO_PLUGIN_TOKEN_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(root).join(PLUGIN_ID);
+    if let Some(root) = path_env("CIACCO_PLUGIN_TOKEN_DIR") {
+        return Ok(root.join(PLUGIN_ID));
     }
-    if let Some(root) = default_plugins_root() {
-        return root.join(PLUGIN_ID);
+    if !cfg!(target_os = "android") {
+        if let Some(root) = default_plugins_root() {
+            return Ok(root.join(PLUGIN_ID));
+        }
     }
-    resolve_cache_dir().join("credentials").join(PLUGIN_ID)
+    Ok(resolve_cache_dir()?.join("credentials").join(PLUGIN_ID))
 }
 
 fn sidecar_file(plugin_dir: &Path) -> PathBuf {
@@ -5813,35 +6133,48 @@ fn generate_compatibility_token() -> Result<String, String> {
     generate_token().map(|hex| format!("ytm_{hex}"))
 }
 
-fn read_sidecar_credential(path: &Path) -> Option<SidecarCredential> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > 16 * 1024 {
-        return None;
-    }
-    let record: SidecarCredential = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+fn read_sidecar_credential(path: &Path) -> Result<Option<SidecarCredential>, String> {
+    let Some(bytes) = credential::read_bounded_credential_file(path)? else {
+        return Ok(None);
+    };
+    let record: SidecarCredential = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("Invalid management sidecar {}", path.display()))?;
     let token = record.token.trim();
     if record.plugin_id != PLUGIN_ID
         || token.len() < 16
         || token.chars().any(char::is_control)
-        || record.origin.trim().is_empty()
+        || credential::validate_origin(&record.origin).is_err()
     {
-        return None;
+        return Err(format!("Invalid management sidecar {}", path.display()));
     }
-    Some(SidecarCredential {
+    Ok(Some(SidecarCredential {
         plugin_id: record.plugin_id,
         origin: record.origin,
         token: token.to_string(),
-    })
+    }))
 }
 
-fn write_sidecar_credential(path: &Path, credential: &SidecarCredential) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating credential dir {}: {e}", parent.display()))?;
+fn write_private_file(path: &Path, payload: &[u8], replace: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        credential::create_private_dir(parent).map_err(Error::other)?;
     }
-    let payload = serde_json::to_vec(credential)
-        .map_err(|e| format!("No se pudo serializar la credencial: {e}"))?;
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), generate_token()?));
+    // Never follow an existing symlink or replace a directory.
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Not a regular secret file",
+            ));
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        generate_token().map_err(Error::other)?
+    ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -5849,24 +6182,26 @@ fn write_sidecar_credential(path: &Path, credential: &SidecarCredential) -> Resu
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(&tmp)
-        .map_err(|e| format!("Cannot create temporary credential: {e}"))?;
-    use std::io::Write;
-    if let Err(e) = file.write_all(&payload).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Cannot write temporary credential: {e}"));
-    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(payload)?;
+        file.sync_all()
+    })();
     drop(file);
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "No se pudo guardar la credencial en {}: {err}",
-            path.display()
-        ));
-    }
-    Ok(())
+    let result = result.and_then(|_| {
+        if replace {
+            std::fs::rename(&tmp, path)
+        } else {
+            std::fs::hard_link(&tmp, path)
+        }
+    });
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 fn load_or_create_credential(
@@ -5881,18 +6216,35 @@ fn load_or_create_credential(
         // An explicit environment secret never gets copied to disk.
         return Ok(token.to_string());
     }
+    credential::validate_origin(origin)?;
     let path = sidecar_file(plugin_dir);
-    let token = match read_sidecar_credential(&path) {
-        Some(record) => record.token,
-        None => generate_token()?,
-    };
-    let credential = SidecarCredential {
-        plugin_id: PLUGIN_ID.to_string(),
-        origin: origin.to_string(),
-        token: token.clone(),
-    };
-    write_sidecar_credential(&path, &credential)?;
-    Ok(token)
+    for _ in 0..4 {
+        let previous = read_sidecar_credential(&path)?;
+        let token = match &previous {
+            Some(record) => record.token.clone(),
+            None => generate_token()?,
+        };
+        let record = SidecarCredential {
+            plugin_id: PLUGIN_ID.to_string(),
+            origin: origin.to_string(),
+            token: token.clone(),
+        };
+        let payload = serde_json::to_vec(&record)
+            .map_err(|_| "Cannot serialize management credential".to_string())?;
+        match write_private_file(&path, &payload, previous.is_some()) {
+            Ok(()) => return Ok(token),
+            Err(err) if previous.is_none() && err.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Cannot publish management credential {}: {err}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Err("Management credential changed repeatedly".into())
 }
 
 fn bin_works(bin: impl AsRef<std::ffi::OsStr>) -> bool {
@@ -5921,55 +6273,111 @@ fn bin_works(bin: impl AsRef<std::ffi::OsStr>) -> bool {
     }
 }
 
-fn sibling_binary(name: &str) -> PathBuf {
-    exe_dir().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+fn sibling_binary(name: &str) -> Option<PathBuf> {
+    Some(exe_dir()?.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
 }
 
-fn detect_botguard() -> (Option<PathBuf>, bool) {
-    let sibling = sibling_binary("rustypipe-botguard");
-    if sibling.is_file() && bin_works(&sibling) {
-        return (Some(sibling), true);
-    }
-    if bin_works("rustypipe-botguard") {
-        return (None, true);
-    }
-    (None, false)
+fn path_binary(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&file))
+        .find(|candidate| candidate.is_file())
+        .filter(|candidate| bin_works(candidate))
+}
+
+fn detect_botguard() -> Option<PathBuf> {
+    sibling_binary("rustypipe-botguard")
+        .filter(|path| path.is_file() && bin_works(path))
+        .or_else(|| path_binary("rustypipe-botguard"))
 }
 
 fn detect_yt_dlp() -> Option<PathBuf> {
     if std::env::var_os("YTM_BRIDGE_DISABLE_YT_DLP").is_some_and(|v| v == "1") {
         return None;
     }
-    let sibling = sibling_binary("yt-dlp");
-    if sibling.is_file() && bin_works(&sibling) {
+    if let Some(sibling) = sibling_binary("yt-dlp").filter(|path| path.is_file() && bin_works(path))
+    {
         return Some(sibling);
     }
-    if std::env::var_os("YTM_BRIDGE_ALLOW_YT_DLP_PATH").is_some_and(|v| v == "1")
-        && bin_works("yt-dlp")
-    {
-        return Some(PathBuf::from("yt-dlp"));
+    if std::env::var_os("YTM_BRIDGE_ALLOW_YT_DLP_PATH").is_some_and(|v| v == "1") {
+        return path_binary("yt-dlp");
     }
     None
 }
 
-fn build_rustypipe() -> Result<(RustyPipe, bool, PathBuf), String> {
-    let cache_dir = resolve_cache_dir();
-    std::fs::create_dir_all(&cache_dir)
-        .map_err(|e| format!("Failed creating cache dir {}: {e}", cache_dir.display()))?;
-
-    let (botguard_bin, botguard_available) = detect_botguard();
-    let mut builder = RustyPipe::builder()
-        .storage_dir(&cache_dir)
-        .po_token_cache()
-        .no_reporter();
+fn build_with_optional_botguard<T, E>(
+    botguard_bin: Option<&Path>,
+    mut build: impl FnMut(Option<&Path>) -> Result<T, E>,
+) -> Result<(T, bool), E> {
     if let Some(bin) = botguard_bin {
-        builder = builder.botguard_bin(bin);
+        // RustyPipe verifies the API version during construction, not just
+        // the helper's exit status. A mismatched optional helper must not
+        // prevent the whole bridge from starting.
+        if let Ok(client) = build(Some(bin)) {
+            return Ok((client, true));
+        }
     }
+    build(None).map(|client| (client, false))
+}
 
-    let rp = builder
-        .build_with_client(reqwest::Client::builder().pool_max_idle_per_host(8))
-        .map_err(|e| format!("Failed initializing RustyPipe: {e}"))?;
+fn build_rustypipe() -> Result<(RustyPipe, bool, PathBuf), String> {
+    let cache_dir = resolve_cache_dir()?;
+    credential::create_private_dir(&cache_dir)?;
+
+    let botguard_bin = detect_botguard();
+    let (rp, botguard_available) = build_with_optional_botguard(botguard_bin.as_deref(), |bin| {
+        let builder = RustyPipe::builder()
+            .storage_dir(&cache_dir)
+            .po_token_cache()
+            .no_reporter();
+        let builder = match bin {
+            Some(bin) => builder.botguard_bin(bin.as_os_str()),
+            None => builder.no_botguard(),
+        };
+        builder.build_with_client(reqwest::Client::builder().pool_max_idle_per_host(8))
+    })
+    .map_err(|e| format!("Failed initializing RustyPipe: {e}"))?;
     Ok((rp, botguard_available, cache_dir))
+}
+
+fn text_env(key: &str) -> Result<Option<String>, String> {
+    match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key} must be valid UTF-8")),
+    }
+}
+
+fn requested_bind_address() -> Result<SocketAddr, String> {
+    parse_bind_address(
+        &text_env("YTM_BRIDGE_BIND")?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| MANIFEST_ORIGIN.trim_start_matches("http://").to_string()),
+    )
+}
+
+fn management_token_for_cli(
+    plugin_dir: &Path,
+    env_token: Option<&str>,
+    requested_bind: SocketAddr,
+) -> Result<String, String> {
+    if env_token.is_some_and(|value| !value.trim().is_empty()) {
+        // An explicit secret is returned but never persisted.
+        return load_or_create_credential(plugin_dir, env_token, &origin_for_addr(requested_bind));
+    }
+    if let Some(record) = read_sidecar_credential(&sidecar_file(plugin_dir))? {
+        // Reading the token must not change a live bridge's published origin.
+        return Ok(record.token);
+    }
+    if requested_bind.port() == 0 {
+        return Err(
+            "Start the bridge before requesting its token when YTM_BRIDGE_BIND uses port 0".into(),
+        );
+    }
+    load_or_create_credential(plugin_dir, None, &origin_for_addr(requested_bind))
 }
 
 fn print_help() {
@@ -5978,29 +6386,29 @@ fn print_help() {
 ciacco-ytm-bridge {VERSION} — Sidecar HTTP externo (GPL-3.0-or-later) para Ciacco v5
 
 USO:
-  ciacco-ytm-bridge.exe [serve]        Arranca el servidor HTTP
-  ciacco-ytm-bridge.exe token          Muestra el token Bearer (lo crea si no existe)
-  ciacco-ytm-bridge.exe login-oauth    Inicia sesion YouTube via OAuth device flow
-  ciacco-ytm-bridge.exe set-cookies <archivo>
+  ciacco-ytm-bridge [serve]        Arranca el servidor HTTP
+  ciacco-ytm-bridge token          Muestra el token Bearer (lo crea si no existe)
+  ciacco-ytm-bridge login-oauth    Inicia sesion YouTube via OAuth device flow
+  ciacco-ytm-bridge set-cookies <archivo>
                                        Importa cookies Netscape cookies.txt o header Cookie
-  ciacco-ytm-bridge.exe auth-status    Muestra el estado de cookies, OAuth y dependencias
-  ciacco-ytm-bridge.exe logout         Cierra la sesion almacenada (cookies y OAuth)
-  ciacco-ytm-bridge.exe --version      Muestra la version
-  ciacco-ytm-bridge.exe --help         Muestra esta ayuda
+  ciacco-ytm-bridge auth-status    Muestra el estado de cookies, OAuth y dependencias
+  ciacco-ytm-bridge logout         Cierra la sesion almacenada (cookies y OAuth)
+  ciacco-ytm-bridge --version      Muestra la version
+  ciacco-ytm-bridge --help         Muestra esta ayuda
 
 VARIABLES DE ENTORNO:
   YTM_BRIDGE_BIND       127.0.0.1:puerto o [::1]:puerto (predeterminado 127.0.0.1:47910; :0 libre)
   YTM_BRIDGE_DISABLE_YT_DLP  1 desactiva el respaldo opcional yt-dlp
   YTM_BRIDGE_ALLOW_YT_DLP_PATH  1 permite buscar yt-dlp en PATH si no hay un binario vecino valido
   YTM_BRIDGE_TOKEN      Token Bearer explicito; si se define no se escribe en disco
-  CIACCO_PLUGIN_TOKEN_DIR  Raiz de credenciales de plugins (por defecto %LOCALAPPDATA%\\ciacco\\plugins)
-  CIACCO_PLUGIN_DATA_DIR  Directorio de datos del servicio; la cache va en <dir>\\cache
+  CIACCO_PLUGIN_TOKEN_DIR  Raiz de credenciales del host (LOCALAPPDATA/ciacco/plugins o XDG/HOME)
+  CIACCO_PLUGIN_DATA_DIR  Directorio de datos del servicio; la cache va en <dir>/cache
   YTM_BRIDGE_TOKEN_DIR  Directorio propio de yt-music (sobrescribe la raiz; contiene sidecar.json)
   YTM_BRIDGE_CACHE_DIR  Directorio de cache/sesion (sobrescribe CIACCO_PLUGIN_DATA_DIR)"
     );
 }
 
-async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
+async fn run_cli_subcommand(cmd: &str, args: &[std::ffi::OsString]) -> Result<i32, String> {
     if matches!(cmd, "--help" | "-h" | "help") {
         print_help();
         return Ok(0);
@@ -6010,16 +6418,24 @@ async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     if cmd == "token" {
-        let env_token = std::env::var("YTM_BRIDGE_TOKEN").ok();
-        let token = load_or_create_credential(
-            &resolve_plugin_data_dir(),
+        let env_token = text_env("YTM_BRIDGE_TOKEN")?;
+        let token = management_token_for_cli(
+            &resolve_plugin_data_dir()?,
             env_token.as_deref(),
-            MANIFEST_ORIGIN,
+            requested_bind_address()?,
         )?;
         println!("{token}");
         return Ok(0);
     }
 
+    if !matches!(
+        cmd,
+        "login-oauth" | "set-cookies" | "auth-status" | "logout"
+    ) {
+        eprintln!("Unknown command: {cmd}");
+        print_help();
+        return Ok(2);
+    }
     let (rp, botguard_available, cache_dir) = build_rustypipe()?;
     match cmd {
         "login-oauth" => {
@@ -6044,11 +6460,12 @@ async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
         }
         "set-cookies" => {
             let Some(path) = args.get(1) else {
-                eprintln!("Uso: ciacco-ytm-bridge.exe set-cookies <archivo>");
+                eprintln!("Uso: ciacco-ytm-bridge set-cookies <archivo>");
                 return Ok(2);
             };
+            let path = Path::new(path);
             let raw = std::fs::read_to_string(path)
-                .map_err(|e| format!("No se pudo leer {path}: {e}"))?;
+                .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Err("El archivo de cookies esta vacio".into());
@@ -6076,8 +6493,8 @@ async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
                 .map_err(|e| format!("Cookies guardadas pero la validacion fallo: {e}"))?;
             if is_netscape {
                 let cookies_copy = cache_dir.join("cookies.txt");
-                std::fs::write(&cookies_copy, trimmed)
-                    .map_err(|e| format!("No se pudo guardar copia para yt-dlp: {e}"))?;
+                write_private_file(&cookies_copy, trimmed.as_bytes(), true)
+                    .map_err(|e| format!("Cannot store private cookie copy: {e}"))?;
             }
             println!("Cookies importadas y validadas en {}", cache_dir.display());
             Ok(0)
@@ -6089,7 +6506,7 @@ async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
             println!("Cache dir : {}", cache_dir.display());
             println!(
                 "Credencial: {}",
-                sidecar_file(&resolve_plugin_data_dir()).display()
+                sidecar_file(&resolve_plugin_data_dir()?).display()
             );
             println!(
                 "yt-dlp    : {}",
@@ -6130,7 +6547,7 @@ async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
             if rp.user_auth_logout().await.is_ok() {
                 cleared.push("OAuth");
             }
-            credential::revoke_compat_credential(&compatibility_sidecar_path())?;
+            credential::revoke_compat_credential(&compatibility_sidecar_path()?)?;
             if cleared.is_empty() {
                 println!("No habia sesion activa guardada.");
             } else {
@@ -6148,8 +6565,12 @@ async fn run_cli_subcommand(cmd: &str, args: &[String]) -> Result<i32, String> {
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some(cmd) = args.first() {
+        let Some(cmd) = cmd.to_str() else {
+            eprintln!("Invalid CLI command");
+            std::process::exit(2);
+        };
         if cmd != "serve" {
             match run_cli_subcommand(cmd, &args).await {
                 Ok(0) => return,
@@ -6169,13 +6590,7 @@ async fn main() {
 }
 
 async fn serve_bridge() -> Result<(), String> {
-    let requested_bind = parse_bind_address(
-        &std::env::var("YTM_BRIDGE_BIND")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "127.0.0.1:47910".into()),
-    )?;
+    let requested_bind = requested_bind_address()?;
 
     let listener = tokio::net::TcpListener::bind(requested_bind)
         .await
@@ -6183,8 +6598,8 @@ async fn serve_bridge() -> Result<(), String> {
     let bind_addr = listener
         .local_addr()
         .map_err(|e| format!("Failed reading HTTP bridge address: {e}"))?;
-    let plugin_dir = resolve_plugin_data_dir();
-    let env_token = std::env::var("YTM_BRIDGE_TOKEN").ok();
+    let plugin_dir = resolve_plugin_data_dir()?;
+    let env_token = text_env("YTM_BRIDGE_TOKEN")?;
     let explicit_token = env_token
         .as_deref()
         .map(str::trim)
@@ -6197,12 +6612,15 @@ async fn serve_bridge() -> Result<(), String> {
     .map_err(|e| format!("Failed initializing bearer credential: {e}"))?;
     let consumer = Some(
         credential::ensure_compatible(
-            &compatibility_sidecar_path(),
+            &compatibility_sidecar_path()?,
             &origin_for_addr(bind_addr),
             generate_compatibility_token,
         )
         .map_err(|e| format!("Failed initializing audio-matching compatibility credential: {e}"))?,
     );
+    if consumer.as_deref() == Some(bearer_token.as_str()) {
+        return Err("Management and compatibility credentials must be distinct".into());
+    }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(8)
@@ -6377,9 +6795,43 @@ mod tests {
     #[test]
     fn optional_binary_sibling_uses_the_target_suffix() {
         assert_eq!(
-            sibling_binary("yt-dlp").file_name().unwrap(),
+            sibling_binary("yt-dlp").unwrap().file_name().unwrap(),
             std::ffi::OsString::from(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
         );
+    }
+
+    #[test]
+    fn optional_botguard_failure_falls_back_once_and_reports_actual_availability() {
+        let helper = Some(Path::new("synthetic-helper"));
+        let mut attempts = Vec::new();
+        let result = build_with_optional_botguard(helper, |bin| {
+            attempts.push(bin.is_some());
+            if bin.is_some() {
+                Err("incompatible helper")
+            } else {
+                Ok("base client")
+            }
+        });
+        assert_eq!(result, Ok(("base client", false)));
+        assert_eq!(attempts, [true, false]);
+
+        let result = build_with_optional_botguard(helper, |bin| {
+            if bin.is_some() {
+                Ok("helper client")
+            } else {
+                Err("unexpected fallback")
+            }
+        });
+        assert_eq!(result, Ok(("helper client", true)));
+
+        let result: Result<((), bool), _> = build_with_optional_botguard(helper, |bin| {
+            Err(if bin.is_some() {
+                "helper error"
+            } else {
+                "base error"
+            })
+        });
+        assert_eq!(result, Err("base error"));
     }
 
     #[test]
@@ -6643,6 +7095,119 @@ mod tests {
         assert_eq!(subscriptions[1].title, "Videoclip");
         assert!(subscriptions[1].artists.is_empty());
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn path_configuration_preserves_os_strings_and_requires_absolute_defaults() {
+        use std::ffi::OsString;
+        assert_eq!(
+            nonempty_path(Some(OsString::from(" folder "))),
+            Some(PathBuf::from(" folder "))
+        );
+        assert!(nonempty_path(Some(OsString::new())).is_none());
+        assert!(absolute_path(Some(OsString::from("relative"))).is_none());
+        assert_eq!(
+            absolute_path(Some(std::env::temp_dir().into_os_string())),
+            Some(std::env::temp_dir())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = OsString::from_vec(vec![b'x', 0xff]);
+            assert_eq!(
+                nonempty_path(Some(bytes.clone())).unwrap().into_os_string(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_management_credentials_are_preserved_without_leaking_contents() {
+        let directory = std::env::temp_dir().join(format!(
+            "ytm-bridge-invalid-sidecar-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = sidecar_file(&directory);
+        let invalid = [
+            br#"{"pluginId":"other","origin":"http://127.0.0.1:47910","token":"secret-fixture-only"}"#.to_vec(),
+            br#"{"pluginId":"yt-music","origin":"https://foreign.example:443","token":"secret-fixture-only"}"#.to_vec(),
+            br#"{"pluginId":"yt-music","origin":"http://127.0.0.1:47910/path","token":"secret-fixture-only"}"#.to_vec(),
+            br#"{"pluginId":"yt-music","origin":"http://[::1]:0","token":"secret-fixture-only"}"#.to_vec(),
+            br#"{"pluginId":"yt-music","origin":"http://127.0.0.1:47910","token":{"secret-fixture-only":true}}"#.to_vec(),
+            vec![b'x'; 16 * 1024 + 1],
+        ];
+        for data in invalid {
+            std::fs::write(&path, &data).unwrap();
+            let error = load_or_create_credential(&directory, None, MANIFEST_ORIGIN).unwrap_err();
+            assert!(!error.contains("secret-fixture-only"));
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn token_command_preserves_live_origin_and_secret_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "ytm-bridge-token-cli-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ephemeral = parse_bind_address("[::1]:0").unwrap();
+        assert!(management_token_for_cli(&directory, None, ephemeral).is_err());
+        assert!(!directory.exists());
+        let actual = "http://[::1]:54000";
+        let token = load_or_create_credential(&directory, None, actual).unwrap();
+        let path = sidecar_file(&directory);
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            management_token_for_cli(&directory, None, ephemeral).unwrap(),
+            token
+        );
+        assert_eq!(
+            management_token_for_cli(
+                &directory,
+                None,
+                parse_bind_address("127.0.0.1:47910").unwrap()
+            )
+            .unwrap(),
+            token
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let secret_copy = directory.join("synthetic-cookie.txt");
+        write_private_file(&secret_copy, b"first", true).unwrap();
+        write_private_file(&secret_copy, b"second", true).unwrap();
+        assert_eq!(std::fs::read(&secret_copy).unwrap(), b"second");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for secret_path in [&path, &secret_copy] {
+                assert_eq!(
+                    std::fs::metadata(secret_path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            assert_eq!(
+                std::fs::metadata(&directory).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            let alias = directory.join("alias");
+            std::os::unix::fs::symlink(&secret_copy, &alias).unwrap();
+            assert!(write_private_file(&alias, b"overwritten", true).is_err());
+            assert_eq!(std::fs::read(&secret_copy).unwrap(), b"second");
+            std::fs::remove_file(alias).unwrap();
+        }
+        std::fs::remove_file(secret_copy).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
@@ -6916,6 +7481,153 @@ mod tests {
             Some(1)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn home_fallback_rate_limit_is_not_an_empty_success() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-home-fallback-{}-{}",
+            std::process::id(),
+            PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed),
+        ));
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let budget = HomeEnrichmentBudget::new(Duration::ZERO);
+        let error = recommendation_shelf_with(
+            &state,
+            Some("seed".into()),
+            false,
+            budget,
+            |seed| async move {
+                assert_eq!(seed, "seed");
+                Err(rustypipe::error::Error::HttpStatus(429, "synthetic".into()))
+            },
+        )
+        .await
+        .err()
+        .expect("429 must stay typed");
+        assert_eq!(error.code, api_error::ApiErrorCode::RateLimited);
+        assert_eq!(error.retry_after_ms, Some(30_000));
+        let result = PreparedHome::from_sources(
+            PluginHomeFeed {
+                shelves: Vec::new(),
+            },
+            Vec::new(),
+            budget,
+            Some(error.clone()),
+        );
+        assert_eq!(result.err().unwrap(), error);
+        let partial = PreparedHome::from_sources(
+            PluginHomeFeed {
+                shelves: vec![PluginHomeShelf {
+                    id: "available".into(),
+                    title: "Available".into(),
+                    subtitle: String::new(),
+                    items: vec![PluginSearchItem::Track(PluginTrack {
+                        remote_id: "other".into(),
+                        title: "Other track".into(),
+                        artists: vec![],
+                        album: String::new(),
+                        duration_ms: 1,
+                        artwork_url: None,
+                        mime_type: None,
+                        bitrate: None,
+                        lossless: None,
+                    })],
+                    library: false,
+                }],
+            },
+            Vec::new(),
+            budget,
+            Some(error),
+        )
+        .unwrap();
+        assert!(!partial.cacheable);
+        assert!(
+            recommendation_shelf_with(&state, None, false, budget, |_| async {
+                panic!("missing seed must not request radio")
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn home_library_continuation_keeps_partial_rows_on_timeout_and_drops_stale_epochs() {
+        use rustypipe::error::Error;
+        use std::cell::Cell;
+
+        fn first_page() -> Paginator<u8> {
+            let mut first = Paginator::default();
+            first.items = vec![1];
+            first.ctoken = Some("cursor".into());
+            first
+        }
+        let dropped = Cell::new(false);
+        struct DropSignal<'a>(&'a Cell<bool>);
+        impl Drop for DropSignal<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let (rows, error) = collect_home_paginator_with(
+            first_page(),
+            4,
+            Duration::from_millis(30),
+            || true,
+            |_| async {
+                let _guard = DropSignal(&dropped);
+                std::future::pending::<Result<Paginator<u8>, Error>>().await
+            },
+        )
+        .await;
+        assert_eq!(rows, vec![1]);
+        assert!(dropped.get());
+        assert_eq!(
+            error.unwrap().code,
+            api_error::ApiErrorCode::UpstreamUnavailable
+        );
+
+        let current = Cell::new(true);
+        let (rows, error) = collect_home_paginator_with(
+            first_page(),
+            4,
+            Duration::from_secs(1),
+            || current.get(),
+            |_| async {
+                current.set(false);
+                let mut next = Paginator::default();
+                next.items = vec![2];
+                Ok(next)
+            },
+        )
+        .await;
+        assert!(rows.is_empty());
+        assert_eq!(
+            error.unwrap().code,
+            api_error::ApiErrorCode::AuthUnavailable
+        );
+
+        let calls = Cell::new(0);
+        let (rows, error) = collect_home_paginator_with(
+            first_page(),
+            4,
+            Duration::from_secs(1),
+            || true,
+            |_| async {
+                calls.set(calls.get() + 1);
+                Ok(first_page())
+            },
+        )
+        .await;
+        assert_eq!(calls.get(), 1);
+        assert_eq!(rows, vec![1]);
+        assert_eq!(
+            error.unwrap().code,
+            api_error::ApiErrorCode::UpstreamUnavailable
+        );
     }
 
     #[tokio::test]
@@ -8032,7 +8744,7 @@ mod tests {
                 .as_nanos()
         ));
         let state = test_app_state(reqwest::Client::new(), dir.clone());
-        let track = audio_track_for(&state, "fixture");
+        let track = audio_track_for(&state, "fixture").unwrap();
         *track.meta.write().await = Some(AudioMeta {
             total_len: 1024,
             mime: "audio/mp4".into(),
@@ -8085,6 +8797,9 @@ mod tests {
         let data = Arc::new((0..1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let (fresh, hits) = spawn_range_server(Arc::clone(&data), None).await;
         track.primary.write().await.as_mut().unwrap().url = fresh;
+        // Simulate passage of the advertised backoff without a wall-clock wait.
+        track.rate_limit.0.lock().unwrap().as_mut().unwrap().until =
+            Instant::now() - Duration::from_secs(1);
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
         headers.insert(header::RANGE, "bytes=1000-".parse().unwrap());
@@ -8182,7 +8897,7 @@ mod tests {
         let mut state = test_app_state(client.clone(), dir.clone());
         Arc::get_mut(&mut state).unwrap().bind_addr = addr;
         *state.consumer_token.lock().unwrap() = Some("matching-only".into());
-        let track = audio_track_for(&state, "fixture");
+        let track = audio_track_for(&state, "fixture").unwrap();
         *track.meta.write().await = Some(AudioMeta {
             total_len: upstream_bytes.len() as u64,
             mime: "audio/mp4".into(),
@@ -8285,6 +9000,522 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         server.abort();
         let _ = server.await;
+        drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn seed_range_stress_track(state: &AppState, url: String, total: u64) -> Arc<ProxyTrack> {
+        let track = audio_track_for(state, "stress-fixture").unwrap();
+        track
+            .desired_itag
+            .store(FALLBACK_AUDIO_ITAG, Ordering::Release);
+        *track.meta.write().await = Some(AudioMeta {
+            total_len: total,
+            mime: "audio/mp4".into(),
+            bitrate: None,
+            loudness_db: None,
+            duration_ms: None,
+        });
+        *track.primary.write().await = Some(UpstreamStream {
+            url,
+            headers: HashMap::new(),
+            expires_unix: now_unix() + 3600,
+            itag: Some(FALLBACK_AUDIO_ITAG),
+            mime: "audio/mp4".into(),
+            total_len: total,
+        });
+        track
+    }
+
+    fn range_stress_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ytm-range-stress-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[tokio::test]
+    async fn active_track_capacity_does_not_duplicate_range_or_retry_state() {
+        let dir = range_stress_dir("active-capacity");
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let mut active: Vec<_> = (0..AUDIO_TRACK_CACHE_CAP)
+            .map(|index| Some(audio_track_for(&state, &format!("track-{index}")).unwrap()))
+            .collect();
+        let first = active[0].as_ref().unwrap().clone();
+        state
+            .audio_tracks
+            .lock()
+            .unwrap()
+            .get_mut("track-0")
+            .unwrap()
+            .last_used = Instant::now() - Duration::from_secs(10);
+        let held = first.range_slots.acquire().await.unwrap();
+        first.remember_rate_limit(&ApiError::rate_limited(60_000));
+        let denied = audio_track_for(&state, "overflow").err().unwrap();
+        assert_eq!(denied.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(denied.code, api_error::ApiErrorCode::UpstreamUnavailable);
+        assert_eq!(denied.retry_after_ms, Some(1_000));
+        assert_eq!(
+            state.audio_tracks.lock().unwrap().len(),
+            AUDIO_TRACK_CACHE_CAP
+        );
+        let reused = audio_track_for(&state, "track-0").unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert_eq!(
+            reused.range_slots.available_permits(),
+            AUDIO_RANGE_CONCURRENCY - 1
+        );
+        assert_eq!(
+            reused.rate_limit.check().unwrap_err().status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(held);
+        // Only this entry has no live stream or resolver referencing it.
+        drop(active[1].take());
+        let replacement = audio_track_for(&state, "overflow").unwrap();
+        {
+            let cache = state.audio_tracks.lock().unwrap();
+            assert_eq!(cache.len(), AUDIO_TRACK_CACHE_CAP);
+            assert!(!cache.contains_key("track-1"));
+            assert!(Arc::ptr_eq(&cache["track-0"].track, &first));
+            assert!(Arc::ptr_eq(&cache["overflow"].track, &replacement));
+        }
+        // Once two entries are idle, preserve the LRU among only those entries.
+        drop(active[2].take());
+        drop(replacement);
+        state
+            .audio_tracks
+            .lock()
+            .unwrap()
+            .get_mut("track-2")
+            .unwrap()
+            .last_used = Instant::now() - Duration::from_secs(5);
+        let final_track = audio_track_for(&state, "new-track").unwrap();
+        {
+            let cache = state.audio_tracks.lock().unwrap();
+            assert_eq!(cache.len(), AUDIO_TRACK_CACHE_CAP);
+            assert!(!cache.contains_key("track-2"));
+            assert!(cache.contains_key("overflow"));
+            assert!(Arc::ptr_eq(&cache["new-track"].track, &final_track));
+        }
+        drop((active, first, reused, final_track, state));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_403_refresh_failure_is_shared_then_recovers() {
+        let data = Arc::new(vec![0u8; 2048]);
+        let (stale, _) = spawn_range_server(data.clone(), Some(0)).await;
+        let (fresh, _) = spawn_range_server(data, None).await;
+        let dir = range_stress_dir("403");
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let track = seed_range_stress_track(&state, stale.clone(), 2048).await;
+        let original = track.primary.read().await.clone().unwrap();
+        let rejected = fetch_upstream_range(&state.http, &original, 1, 2)
+            .await
+            .unwrap_err();
+        assert!(rejected.refresh);
+        assert_eq!(rejected.api.status, StatusCode::GONE);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let jobs: Vec<_> = (0..16)
+            .map(|_| {
+                let (track, attempts, stale, barrier) = (
+                    track.clone(),
+                    attempts.clone(),
+                    stale.clone(),
+                    barrier.clone(),
+                );
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    track
+                        .refresh_primary_with(&stale, |_| async move {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Err(ApiError::stale_stream())
+                        })
+                        .await
+                })
+            })
+            .collect();
+        for result in futures_util::future::join_all(jobs).await {
+            assert_eq!(result.unwrap().err().unwrap().status, StatusCode::GONE);
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!track.primary.read().await.as_ref().unwrap().is_valid());
+        // Explicitly advance the gate deadline; no flaky multi-second sleep.
+        track
+            .primary_failure
+            .0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .until = Instant::now() - Duration::from_secs(1);
+        let meta = track.meta.read().await.clone().unwrap();
+        let mut refreshed = original.clone();
+        refreshed.url = fresh.clone();
+        let response = track
+            .refresh_primary_with(&stale, |wanted| async move {
+                assert_eq!(wanted, Some(FALLBACK_AUDIO_ITAG));
+                Ok((refreshed, meta))
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.url, fresh);
+        // Late waiter referring to the old URL must reuse the published URL.
+        let response = track
+            .refresh_primary_with(&stale, |_| async {
+                panic!("late waiter attempted another resolution");
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.url, fresh);
+        drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_429_ranges_respect_track_budget_and_retry_after() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let limited = Arc::new(AtomicBool::new(true));
+        let app = Router::new().route(
+            "/audio",
+            get({
+                let (hits, limited) = (hits.clone(), limited.clone());
+                move || {
+                    let (hits, limited) = (hits.clone(), limited.clone());
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        if limited.load(Ordering::Acquire) {
+                            Response::builder()
+                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                .header(header::RETRY_AFTER, "9")
+                                .body(Body::empty())
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::CONTENT_RANGE, "bytes 100-100/256")
+                                .header(header::CONTENT_TYPE, "audio/mp4")
+                                .body(Body::from(vec![0x22u8]))
+                                .unwrap()
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = range_stress_dir("429");
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let track = seed_range_stress_track(&state, url, 256).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(32));
+        let jobs: Vec<_> = (0..32)
+            .map(|_| {
+                let (state, track, barrier) = (state.clone(), track.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    fetch_audio_chunk(&track, &state, 100, 100)
+                        .await
+                        .unwrap_err()
+                })
+            })
+            .collect();
+        for result in futures_util::future::join_all(jobs).await {
+            let failure = result.unwrap();
+            assert_eq!(failure.status, StatusCode::TOO_MANY_REQUESTS);
+            assert!((1..=9_001).contains(&failure.retry_after_ms.unwrap()));
+        }
+        let limited_hits = hits.load(Ordering::SeqCst);
+        assert!((1..=AUDIO_RANGE_CONCURRENCY).contains(&limited_hits));
+        assert_eq!(
+            track.range_slots.available_permits(),
+            AUDIO_RANGE_CONCURRENCY
+        );
+        assert_eq!(
+            fetch_audio_chunk(&track, &state, 100, 100)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), limited_hits);
+        limited.store(false, Ordering::Release);
+        track.rate_limit.0.lock().unwrap().as_mut().unwrap().until =
+            Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            fetch_audio_chunk(&track, &state, 100, 100).await.unwrap(),
+            vec![0x22u8]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), limited_hits + 1);
+        server.abort();
+        let _ = server.await;
+        drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn overlapping_http_seeks_return_exact_206_bodies() {
+        let total = (AUDIO_CHUNK_BYTES * 6 + 17) as usize;
+        let bytes = Arc::new((0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let (url, hits) = spawn_range_server(bytes.clone(), None).await;
+        let dir = range_stress_dir("seeks");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = test_app_state(client.clone(), dir.clone());
+        let track = seed_range_stress_track(&state, url, total as u64).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!(
+            "http://{}/v1/audio/stress-fixture",
+            listener.local_addr().unwrap()
+        );
+        let app = Router::new()
+            .route("/v1/audio/{remote_id}", get(serve_audio))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let jobs: Vec<_> = (0..24)
+            .map(|index| {
+                let (client, proxy, bytes) = (client.clone(), proxy.clone(), bytes.clone());
+                tokio::spawn(async move {
+                    let start = (index * 37_792 + 1) % total;
+                    let end = (start + AUDIO_CHUNK_BYTES as usize + index * 3).min(total - 1);
+                    let response = client
+                        .get(proxy)
+                        .bearer_auth("test-token")
+                        .header(header::RANGE, format!("bytes={start}-{end}"))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                    assert_eq!(
+                        response.headers()[header::CONTENT_RANGE],
+                        format!("bytes {start}-{end}/{total}")
+                    );
+                    assert_eq!(
+                        response.headers()[header::CONTENT_LENGTH],
+                        (end - start + 1).to_string()
+                    );
+                    assert_eq!(&response.bytes().await.unwrap()[..], &bytes[start..=end]);
+                })
+            })
+            .collect();
+        let results = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures_util::future::join_all(jobs),
+        )
+        .await
+        .unwrap();
+        for result in results {
+            result.unwrap();
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 48);
+        assert_eq!(
+            track.range_slots.available_permits(),
+            AUDIO_RANGE_CONCURRENCY
+        );
+        server.abort();
+        let _ = server.await;
+        drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn slow_or_truncated_ranges_do_not_re_resolve_a_valid_url() {
+        async fn bad_body(AxumPath(kind): AxumPath<String>) -> Response {
+            let body = if kind == "truncated" {
+                Body::from_stream(stream::once(async {
+                    Ok::<_, std::io::Error>(Bytes::from_static(&[1]))
+                }))
+            } else {
+                Body::from_stream(stream::once(std::future::pending::<
+                    Result<Bytes, std::io::Error>,
+                >()))
+            };
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, "bytes 10-11/256")
+                .header(header::CONTENT_TYPE, "audio/mp4")
+                .body(body)
+                .unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/{kind}", get(bad_body));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = range_stress_dir("bad-body");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let state = test_app_state(client, dir.clone());
+        let track = seed_range_stress_track(&state, format!("http://{addr}/truncated"), 256).await;
+        for kind in ["truncated", "slow"] {
+            let url = format!("http://{addr}/{kind}");
+            track.primary.write().await.as_mut().unwrap().url = url.clone();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                fetch_audio_chunk(&track, &state, 10, 11),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(outcome.status, StatusCode::BAD_GATEWAY);
+            let cached = track.primary.read().await.clone().unwrap();
+            assert_eq!(cached.url, url);
+            assert!(cached.is_valid());
+            assert!(track.primary_failure.0.lock().unwrap().is_none());
+        }
+        server.abort();
+        let _ = server.await;
+        drop(track);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disconnect_drops_slow_upstream_body_and_releases_range_permit() {
+        struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let total = AUDIO_CHUNK_BYTES * 2;
+        let app = Router::new().route(
+            "/audio",
+            get({
+                let (started, dropped) = (started.clone(), dropped.clone());
+                move |headers: HeaderMap| {
+                    let (started, dropped) = (started.clone(), dropped.clone());
+                    async move {
+                        let (start, end) =
+                            parse_byte_range(headers[header::RANGE].to_str().unwrap(), total)
+                                .unwrap();
+                        let body = if start == 0 {
+                            Body::from(vec![0x35u8; (end - start + 1) as usize])
+                        } else {
+                            Body::from_stream(stream::once(async move {
+                                let _notify = NotifyOnDrop(dropped);
+                                started.notify_one();
+                                std::future::pending::<Result<Bytes, std::io::Error>>().await
+                            }))
+                        };
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(header::CONTENT_TYPE, "audio/mp4")
+                            .body(body)
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let upstream_server =
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = range_stress_dir("disconnect");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = test_app_state(client.clone(), dir.clone());
+        let track = seed_range_stress_track(&state, url, total).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = format!("http://{proxy_addr}/v1/audio/stress-fixture");
+        let app = Router::new()
+            .route("/v1/audio/{remote_id}", get(serve_audio))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut response = client
+            .get(&proxy)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut received = 0;
+        while received < AUDIO_CHUNK_BYTES {
+            let chunk = tokio::time::timeout(Duration::from_secs(3), response.chunk())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(chunk.iter().all(|byte| *byte == 0x35));
+            received += chunk.len() as u64;
+        }
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(3), dropped.notified())
+            .await
+            .unwrap();
+        let permits = tokio::time::timeout(
+            Duration::from_secs(3),
+            track
+                .range_slots
+                .acquire_many(AUDIO_RANGE_CONCURRENCY as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(permits);
+        let resumed = client
+            .get(proxy)
+            .bearer_auth("test-token")
+            .header(header::RANGE, "bytes=100-101")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resumed.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&resumed.bytes().await.unwrap()[..], &[0x35u8; 2]);
+        // Disconnect with a seek whose very first chunk is stalled. No HTTP
+        // response headers have been sent yet, so test actual TCP cancellation.
+        let mut socket = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let request = format!(
+            "GET /v1/audio/stress-fixture HTTP/1.1\r\nHost: {proxy_addr}\r\nAuthorization: Bearer test-token\r\nRange: bytes={}-{}\r\n\r\n",
+            AUDIO_CHUNK_BYTES, total - 1
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut socket, request.as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(3), dropped.notified())
+            .await
+            .unwrap();
+        let permits = tokio::time::timeout(
+            Duration::from_secs(3),
+            track
+                .range_slots
+                .acquire_many(AUDIO_RANGE_CONCURRENCY as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(track.prefix_fill.try_lock().is_ok());
+        drop(permits);
+        server.abort();
+        upstream_server.abort();
+        let _ = server.await;
+        let _ = upstream_server.await;
         drop(track);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

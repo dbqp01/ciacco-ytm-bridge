@@ -274,6 +274,7 @@ dependencies = [
  "axum",
  "futures-util",
  "getrandom 0.2.17",
+ "httpdate",
  "reqwest",
  "rquickjs-sys",
  "rustypipe",

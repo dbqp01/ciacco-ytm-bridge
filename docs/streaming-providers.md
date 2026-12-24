@@ -61,18 +61,38 @@ y una URL de audio dentro del alcance; nunca la credencial de gestión.
 Solo la credencial de gestión obtiene `authenticated` y `authMethod` en health.
 
 Los errores HTTP conservan `error` para clientes v1 y añaden `code`
-camelCase, `retryable` y, cuando corresponde, `retryAfterMs`. Los códigos
+camelCase y, cuando corresponde, `retryAfterMs`. Los códigos
 incluyen `authRequired` (401: Bearer local ausente/inválido o cuenta web requerida, con mensajes fijos distintos), `authUnavailable` (503: sesión upstream no utilizable), `rateLimited` (429),
 `staleStream` (410) y `upstreamUnavailable`. No transportar mensajes crudos,
-tokens ni URLs firmadas de upstream. Un Retry-After de segundos válido
-se convierte a milisegundos con límite de 24 h; si falta, no es válido o
-es una fecha HTTP, se utiliza 30 s.
+tokens ni URLs firmadas de upstream. Un `Retry-After` de segundos o fecha
+HTTP válida se convierte en milisegundos respecto de la hora actual, con
+límite de 24 h. Las fechas pasadas dan 0; si falta el valor o no es válido,
+se utilizan 30 s.
+
+Home devuelve las secciones útiles aunque fallen otras fuentes, pero no
+almacena como definitivas las respuestas parciales por error ni las vacías.
+Si ningún origen devuelve secciones útiles, el error de origen accionable
+(por ejemplo, `rateLimited`) conserva su estado y `Retry-After`. En
+`/v1/home/progress`, cuando está habilitado, exige una sesión de invitado;
+`complete` significa
+que el snapshot de presentación quedó finalizado, no que todos los orígenes
+respondieron correctamente. Una desconexión cancela la actualización pendiente;
+un cambio de generación de autenticación impide emitir o guardar ese snapshot.
 
 POST /v1/streams/resolve acepta `forceRefresh: true` opcional para solicitar
 una resolución fresca del ID exacto; el contenido completo ya cacheado por
 una solicitud de gestión no necesita resolver URL. El proxy limita
 reintentos y no multiplica solicitudes ante 429. Refrescar no garantiza
 disponibilidad ni altera el permiso de acceso del proveedor.
+
+El proxy conserva hasta 8 instancias de pista; solo las inactivas se
+pueden expulsar. Cada pista admite 4 peticiones de rango simultáneas.
+Si todas las instancias están ocupadas, un nuevo ID recibe 503 local
+`upstreamUnavailable` con `retryAfterMs: 1000`, no un 429 del proveedor.
+Un 429 real comparte su espera por pista; un fallo de resolución no
+activa nuevos intentos durante 2 s. La cancelación libera permisos y
+los cuerpos incompletos no entran en el prefijo cacheado. No se impone
+un límite global adicional a todos los hosts/operaciones de catálogo.
 
 ### 2. Módulos comunes, sin un binario universal
 
@@ -154,8 +174,29 @@ rutas de diagnóstico públicas en loopback.
 `yt-dlp` es opcional: detecta un binario vecino con el sufijo nativo del
 sistema; `YTM_BRIDGE_ALLOW_YT_DLP_PATH=1` autoriza la búsqueda en PATH y
 `YTM_BRIDGE_DISABLE_YT_DLP=1` desactiva ambos caminos. La detección
-de rustypipe-botguard (incluido PATH) conserva su comportamiento previo.
+de rustypipe-botguard acepta el ejecutable vecino o la primera coincidencia
+en una entrada absoluta de PATH. Se entrega la ruta absoluta elegida a
+RustyPipe o se desactiva BotGuard si no existe una opción válida, evitando
+su descubrimiento implícito desde el directorio de trabajo. La comprobación
+propia tiene un límite de dos segundos; la dependencia puede volver a
+examinar el ejecutable elegido. Si la construcción con el helper falla
+(por ejemplo, por versión de API incompatible), se intenta una sola vez
+sin BotGuard y se informa la disponibilidad efectiva. No se instala
+software adicional automáticamente.
 Ctrl+C y SIGTERM en Unix cierran el servidor con drenaje acotado.
+
+Las rutas explícitas conservan sus bytes nativos y espacios; se ignoran
+los defaults relativos de `LOCALAPPDATA`, `XDG_DATA_HOME` y `HOME`.
+La caché autónoma existente junto al ejecutable se conserva; una nueva
+instalación intenta usar `<raíz de plugins>/yt-music/cache`. No se toma
+el directorio de trabajo como fallback si falla la detección del ejecutable.
+Los secretos se publican mediante temporales privados (0600 y directorios
+nuevos 0700 en Unix; ACL heredada del perfil privado en Windows), sin
+sobrescribir un sidecar inválido ni una creación concurrente. El host debe
+proporcionar directorios privados: no se reparan permisos globalmente ni
+se sigue un enlace a un archivo de credenciales. Un token de gestión nunca
+puede ser igual al token restringido, incluso al configurar un token manual.
+`token` devuelve el existente sin alterar el origen registrado.
 
 El manifiesto 0.5.6 contiene artefactos publicados de Windows; no se
 han sustituido esas URLs/hashes ni se anuncian builds inéditos. Linux
@@ -179,5 +220,24 @@ triple). En compilación cruzada, `CC_<triple>` y `AR_<triple>` (guiones
 reemplazados por guiones bajos) deben apuntar a clang y llvm-ar del NDK;
 `CFLAGS_<triple>` selecciona el target/API y sysroot. Si se usa otro LLVM
 para Bindgen, el `-resource-dir` debe corresponder al LLVM de `libclang`.
-Un check exitoso no verifica enlazado, empaquetado ni ejecución en un teléfono
+Para el gate de lint cruzado, instala ambos targets y verifica uno por uno,
+con el mismo entorno NDK/LLVM explicado arriba:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo clippy --all-targets --locked --target aarch64-linux-android -- -D warnings
+cargo clippy --all-targets --locked --target x86_64-linux-android -- -D warnings
+```
+
+Un check o lint exitoso no verifica enlazado, empaquetado ni ejecución en un teléfono
 u Android TV.
+
+[Contrato de integración con Ciacco](ciacco-integration.md).
+
+## Verificación de rendimiento de Ola 2
+
+El [informe Release A/B](verification-ola2.md) recoge el tamaño exacto del
+binario (−31,16 %), memoria y latencias sintéticas, incluidas las regresiones
+pequeñas de seeks y los motivos para mantener los workers adaptativos.
+El [banco reproducible](../bench/README.md) no usa datos privados ni tráfico
+externo; no acredita latencia de Internet ni ejecución física Android/TV.

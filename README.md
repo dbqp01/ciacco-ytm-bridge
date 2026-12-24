@@ -20,13 +20,13 @@ Vive en su propio repo/proceso con su propia licencia (**GPL-3.0-or-later**, ver
 3. **Refresco y respaldo `yt-dlp.exe`:** si la URL caduca o responde `401/403/410/416`, el bridge pide una URL nueva y reintenta el rango sin reiniciar el proceso ni el reproductor. Si la vía primaria falla, `yt-dlp.exe` (cliente `visionos`, mismo itag) se resuelve de forma perezosa como respaldo y la pista queda fijada a esa fuente secundaria para los rangos siguientes, sin volver a sondear la primaria en cada bloque. No hay descarga completa previa.
 4. **Archivos locales heredados:** `/v1/media/{archivo}` sigue sirviendo las descargas completas que existan en `<cache>/media/*.m4a` de versiones anteriores, con `Range`/`206`. La descarga completa ya no es el camino normal de reproducción.
 
-Cada pista activa mantiene una caché LRU de hasta 8 pistas en memoria. La búsqueda
+La caché LRU admite hasta 8 pistas por bridge; no expulsa instancias activas. Cada pista permite 4 solicitudes de rango en vuelo; al cancelar se liberan sus permisos. Si las 8 están activas, una pista nueva recibe un 503 transitorio con reintento de 1 s. Los 429 comparten el periodo de espera por pista y los fallos de resolución se agrupan durante 2 s. La búsqueda
 de tracks/videos devuelve primero la vista disponible y espera como máximo 180 ms
 por el enriquecimiento de `music_details`; el resto continúa en segundo plano y
 actualiza la caché de búsqueda. El arranque calienta en segundo plano el visitante
 de VISIONOS y el cliente de búsqueda, sin bloquear `/v1/health`.
 
-En la medición Release local del árbol actual con caché temporal, el arranque
+En una medición histórica de Release anterior a la Ola 2 con caché temporal, el arranque
 caliente dejó la primera búsqueda `all` en 674 ms (frente a 1119 ms con la caché
 fría anterior), `resolve` en 100 ms (frente a 603–686 ms) y el primer rango
 `bytes=0-65535` en 1 ms cuando el prefijo ya estaba calentado. La decodificación
@@ -35,6 +35,15 @@ además con una prueba Rust contra el proxy local.
 
 `dist/yt-dlp.exe` es un ejecutable independiente (Unlicense) que puede actualizarse con `.\dist\yt-dlp.exe -U`. Si `rustypipe-botguard` está en `PATH` o junto al ejecutable, rustypipe lo usa para tokens PO en las operaciones autenticadas.
 
+### Banco Release (Ola 2)
+
+En Windows, el ejecutable Release pasó de **26.902.544 a 18.520.576 bytes**
+(−31,16 %) con símbolos de distribución eliminados. En 3 pares sintéticos,
+la memoria privada tras Range pasó de 40,30 a 39,16 MiB; el p50 de 8 seeks
+simultáneos pasó de 0,868 a 1,114 ms. No son mediciones del proveedor real.
+Consulta [el informe A/B y sus límites](docs/verification-ola2.md), los
+[datos sintéticos](docs/verification-ola2-data.json) y el
+[banco reproducible](bench/README.md).
 ## Uso rápido
 
 La release publica tres archivos: `ciacco-ytm-bridge.exe`, `yt-dlp.exe` y un ZIP de manifiesto (en 0.5.6, `ytm-bridge-0.5.6.zip`). El ZIP solo contiene el manifiesto y se puede instalar desde Plugins → Avanzado en un Ciacco compatible; el ejecutable y `yt-dlp.exe` los descarga y verifica Ciacco como servicio gestionado. Para probar a mano, descarga los ejecutables en una misma carpeta (por ejemplo `dist\`):
@@ -50,12 +59,16 @@ Variables de entorno:
 |---|---|---|
 | `YTM_BRIDGE_BIND` | `127.0.0.1:47910` | `127.0.0.1:puerto` o `[::1]:puerto`; puerto 0 elige uno libre. LAN/wildcard rechazados. |
 | `YTM_BRIDGE_TOKEN` | `sidecar.json` | Token Bearer explícito. Si se define, no se lee ni se escribe en disco. |
-| `CIACCO_PLUGIN_TOKEN_DIR` | `%LOCALAPPDATA%\ciacco\plugins` | Raíz de credenciales compartida con el host (`<raíz>/<plugin-id>/sidecar.json`). |
+| `CIACCO_PLUGIN_TOKEN_DIR` | Windows: `%LOCALAPPDATA%\ciacco\plugins`; Unix: `$XDG_DATA_HOME/ciacco/plugins` o `$HOME/.local/share/ciacco/plugins` | Raíz de credenciales compartida con el host (`<raíz>/<plugin-id>/sidecar.json`). |
 | `CIACCO_PLUGIN_DATA_DIR` | no definido | Directorio de datos del servicio inyectado por Ciacco; la caché va en `<dir>\cache`. |
 | `YTM_BRIDGE_TOKEN_DIR` | `<raíz>/yt-music` | Sobrescribe directamente el directorio de este plugin; contiene `sidecar.json`. |
-| `YTM_BRIDGE_CACHE_DIR` | `<CIACCO_PLUGIN_DATA_DIR>\cache` o `.rustypipe-cache` junto al exe | Caché de rustypipe, sesión y media cacheada. |
+| `YTM_BRIDGE_CACHE_DIR` | `<CIACCO_PLUGIN_DATA_DIR>/cache`, o el directorio `.rustypipe-cache` vecino si ya existe; de lo contrario, `<raíz>/yt-music/cache` | Caché de rustypipe, sesión y media cacheada. |
 | `YTM_BRIDGE_DISABLE_YT_DLP` | no definido | `1` desactiva el respaldo opcional yt-dlp. |
-| `YTM_BRIDGE_ALLOW_YT_DLP_PATH` | no definido | `1` permite la búsqueda en PATH si no existe un ejecutable vecino válido. |
+| `YTM_BRIDGE_ALLOW_YT_DLP_PATH` | no definido | `1` permite la búsqueda en entradas absolutas de PATH si no existe un ejecutable vecino válido. |
+
+Los overrides de ruta aceptan la cadena nativa del sistema sin recortar espacios ni perder nombres no UTF-8 en Unix. Usa directorios absolutos, privados y escribibles; los valores implícitos de `LOCALAPPDATA`, `XDG_DATA_HOME` y `HOME` relativos no se usan. El directorio de trabajo no es un sustituto cuando faltan rutas privadas o la ubicación del ejecutable. En Android/Android TV es obligatorio indicar el directorio de caché mediante `CIACCO_PLUGIN_DATA_DIR` o `YTM_BRIDGE_CACHE_DIR`, y preferiblemente indicar también la raíz de credenciales mediante `CIACCO_PLUGIN_TOKEN_DIR` o `YTM_BRIDGE_TOKEN_DIR`.
+
+Se mantienen los tokens y orígenes válidos; `token` solo consulta el existente sin reescribir el origen de una instancia ya activa. Con puerto 0 y sin credencial persistida, primero hay que arrancar el bridge. Un sidecar malformado, ajeno, con origen no loopback literal, enlazado o de más de 16 KiB se rechaza sin sustituirlo. En Unix, los directorios privados nuevos usan permisos 0700 y los archivos secretos nuevos, 0600; los permisos de directorios ya existentes deben controlarse en el despliegue. En Windows se heredan las ACL de los directorios privados del usuario.
 
 El token es obligatorio para todos los endpoints salvo `GET /v1/health` (que solo informa estado mínimo: `status`, `service`, `version`, `authRequired`, `serviceRunning`, `ytDlp`). Se genera una vez y se guarda atómicamente en `%LOCALAPPDATA%\ciacco\plugins\yt-music\sidecar.json` con `{"pluginId":"yt-music","origin":"http://127.0.0.1:47910","token":"..."}`. El host de Ciacco solo descubre la credencial si `pluginId` y `origin` coinciden exactamente con el manifiesto y la URL en uso, el plugin declara `auth` y `allowLocalhost`, y el origen es loopback literal. Por eso el modo automático usa `127.0.0.1:47910`; con `:0`, otro puerto o `YTM_BRIDGE_TOKEN` hay que configurar `baseUrl`/`bearerToken` en Ciacco. El bridge no imprime tokens ni URLs firmadas en sus logs. El Bearer secundario (ytm-bridge/sidecar.json dentro del directorio de yt-music) no da acceso de gestión. Consulta el [alcance exacto, los errores tipados y la portabilidad](docs/streaming-providers.md). El soporte de código fuente en otros sistemas no implica que existan artefactos de distribución para ellos.
 

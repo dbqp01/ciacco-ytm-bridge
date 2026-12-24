@@ -1,5 +1,6 @@
 //! An opt-in, two-snapshot Home response for an isolated guest request.
 
+use std::future::Future;
 use std::io::{self, Write};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ pub(super) struct PreparedHome {
     pub(super) feed: PluginHomeFeed,
     pub(super) deferred: Vec<DeferredHomeTracks>,
     pub(super) budget: HomeEnrichmentBudget,
+    /// A complete display snapshot can contain partial upstream data; do not retain failed-source snapshots.
+    pub(super) cacheable: bool,
 }
 
 fn enrich_existing_rows(items: &mut [PluginSearchItem], rows: Vec<PluginTrack>) {
@@ -52,6 +55,26 @@ fn enrich_existing_rows(items: &mut [PluginSearchItem], rows: Vec<PluginTrack>) 
 }
 
 impl PreparedHome {
+    pub(super) fn from_sources(
+        feed: PluginHomeFeed,
+        deferred: Vec<DeferredHomeTracks>,
+        budget: HomeEnrichmentBudget,
+        failure: Option<ApiError>,
+    ) -> Result<Self, ApiError> {
+        let cacheable = failure.is_none() && !feed.shelves.is_empty();
+        if feed.shelves.is_empty() {
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            feed,
+            deferred,
+            budget,
+            cacheable,
+        })
+    }
+
     async fn complete(
         mut self,
         state: &Arc<AppState>,
@@ -86,13 +109,19 @@ fn ensure_guest(state: &AppState, generation: u64) -> io::Result<()> {
 }
 
 fn read_completed(state: &AppState, generation: u64) -> Option<PluginHomeFeed> {
-    state
+    let mut cache = state
         .home_progress_cache
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .filter(|(epoch, record)| *epoch == generation && record.at.elapsed() <= HOME_CACHE_TTL)
-        .map(|(_, record)| record.feed.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A late caller must not evict a newer guest's completed snapshot.
+    ensure_guest(state, generation).ok()?;
+    if let Some((epoch, record)) = cache.as_ref() {
+        if *epoch == generation && record.at.elapsed() <= HOME_CACHE_TTL {
+            return Some(record.feed.clone());
+        }
+    }
+    *cache = None;
+    None
 }
 
 #[derive(Serialize)]
@@ -142,8 +171,8 @@ fn error(status: StatusCode, code: &'static str) -> ApiError {
     ApiError {
         status,
         message: code.into(),
-        code: if status == StatusCode::BAD_GATEWAY {
-            crate::api_error::ApiErrorCode::UpstreamUnavailable
+        code: if status == StatusCode::NOT_FOUND {
+            crate::api_error::ApiErrorCode::NotFound
         } else {
             crate::api_error::ApiErrorCode::InvalidRequest
         },
@@ -165,10 +194,13 @@ fn finished_response(
     prepared: PreparedHome,
     cache_finished: bool,
 ) -> Result<Response, ApiError> {
+    let cache_finished = cache_finished && prepared.cacheable;
     let complete = prepared.deferred.is_empty();
     let phase = if complete { "complete" } else { "preview" };
     let first = encode(phase, &prepared.feed)
         .map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY, "homeProgressTooLarge"))?;
+    ensure_guest(&state, generation)
+        .map_err(|_| error(StatusCode::CONFLICT, "homeProgressGuestOnly"))?;
     let (initial, preview) = if complete {
         (Some(first), None)
     } else {
@@ -186,6 +218,7 @@ fn finished_response(
             Some(done) => done,
             None => encode("complete", &feed)?,
         };
+        ensure_guest(&state, generation)?;
         if cache_finished {
             let mut cache = state
                 .home_progress_cache
@@ -209,6 +242,17 @@ pub(super) async fn handle(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    handle_with(state, headers, |state| build_home(state, true)).await
+}
+
+async fn handle_with<F>(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    build: impl FnOnce(Arc<AppState>) -> F,
+) -> Result<Response, ApiError>
+where
+    F: Future<Output = Result<PreparedHome, ApiError>>,
+{
     check_auth(&state, &headers)?;
     if !state.home_progress_enabled {
         return Err(error(StatusCode::NOT_FOUND, "homeProgressUnavailable"));
@@ -224,12 +268,14 @@ pub(super) async fn handle(
             feed,
             deferred: Vec::new(),
             budget: HomeEnrichmentBudget::new(Duration::ZERO),
+            cacheable: true,
         };
         return finished_response(Arc::clone(&state), generation, prepared, false);
     }
-    let result = build_home(Arc::clone(&state), true).await;
+    let result = build(Arc::clone(&state)).await;
     active_guest()?;
-    let prepared = result.map_err(|_| error(StatusCode::BAD_GATEWAY, "homeProgressSourceError"))?;
+    // Preserve actionable source errors, particularly a typed 429 and retry delay.
+    let prepared = result?;
     finished_response(Arc::clone(&state), generation, prepared, true)
 }
 
@@ -284,6 +330,7 @@ mod tests {
                 items: Vec::new(),
             }],
             budget: HomeEnrichmentBudget::new(Duration::ZERO),
+            cacheable: true,
         }
     }
 
@@ -402,5 +449,115 @@ mod tests {
         assert!(body.next().await.unwrap().is_err());
         assert!(read_completed(&state, 0).is_none());
         assert!(read_completed(&state, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn typed_source_errors_keep_status_code_and_retry_delay() {
+        use axum::response::IntoResponse;
+
+        let error = handle_with(state(true), auth(), |_| async {
+            Err(ApiError::rate_limited(1501))
+        })
+        .await
+        .err()
+        .unwrap();
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "rateLimited");
+        assert_eq!(json["retryAfterMs"], 1501);
+    }
+
+    #[tokio::test]
+    async fn partial_source_data_completes_the_display_without_becoming_cached() {
+        let state = state(true);
+        let unavailable = ApiError::rate_limited(6000);
+        let empty = || PluginHomeFeed {
+            shelves: Vec::new(),
+        };
+        let error = PreparedHome::from_sources(
+            empty(),
+            Vec::new(),
+            HomeEnrichmentBudget::new(Duration::ZERO),
+            Some(unavailable.clone()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, unavailable);
+        let genuinely_empty = PreparedHome::from_sources(
+            empty(),
+            Vec::new(),
+            HomeEnrichmentBudget::new(Duration::ZERO),
+            None,
+        )
+        .unwrap();
+        assert!(!genuinely_empty.cacheable);
+        let partial = PreparedHome::from_sources(
+            fixture(),
+            Vec::new(),
+            HomeEnrichmentBudget::new(Duration::ZERO),
+            Some(unavailable),
+        )
+        .unwrap();
+        assert!(!partial.cacheable);
+        let mut body = finished_response(Arc::clone(&state), 0, partial, true)
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        let record: serde_json::Value =
+            serde_json::from_slice(&body.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(record["phase"], "complete");
+        assert_eq!(record["feed"], serde_json::to_value(fixture()).unwrap());
+        assert!(body.next().await.is_none());
+        assert!(read_completed(&state, 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn dropped_preview_and_cancelled_generation_never_cache_partial_data() {
+        let state = state(true);
+        let mut body = finished_response(Arc::clone(&state), 0, pending(), true)
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        drop(body);
+        assert!(read_completed(&state, 0).is_none());
+
+        let result = handle_with(Arc::clone(&state), auth(), |state| async move {
+            state.auth_generation.fetch_add(1, Ordering::AcqRel);
+            Ok(pending())
+        })
+        .await;
+        assert_eq!(result.err().unwrap().status, StatusCode::CONFLICT);
+        assert!(read_completed(&state, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_cache_is_evicted_without_a_stale_caller_evicting_new_epoch() {
+        let state = state(true);
+        state.auth_generation.store(1, Ordering::Release);
+        *state.home_progress_cache.lock().unwrap() = Some((
+            1,
+            CachedHome {
+                feed: fixture(),
+                at: Instant::now(),
+            },
+        ));
+        assert!(read_completed(&state, 0).is_none());
+        assert!(read_completed(&state, 1).is_some());
+        state
+            .home_progress_cache
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .1
+            .at = Instant::now() - HOME_CACHE_TTL - Duration::from_secs(1);
+        assert!(read_completed(&state, 1).is_none());
+        assert!(state.home_progress_cache.lock().unwrap().is_none());
     }
 }

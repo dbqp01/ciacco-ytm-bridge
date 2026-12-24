@@ -78,4 +78,35 @@ mod tests {
             enriched
         );
     }
+
+    #[tokio::test]
+    async fn dropping_in_flight_enrichment_drops_its_future_without_fallback() {
+        struct Dropped<'a>(&'a Cell<bool>);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let started = Cell::new(false);
+        let cancelled = Cell::new(false);
+        let budget = HomeEnrichmentBudget::new(Duration::from_secs(3));
+        let mut future = Box::pin(budget.enrich_or(
+            || async {
+                let _guard = Dropped(&cancelled);
+                started.set(true);
+                pending::<()>().await
+            },
+            || panic!("dropping the request is not a timeout"),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(started.get());
+        assert!(!cancelled.get());
+        drop(future);
+        assert!(cancelled.get());
+    }
 }

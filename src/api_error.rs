@@ -5,6 +5,7 @@
 //! no constructor accepting raw provider errors, URLs, cookies or tokens.
 
 use std::fmt;
+use std::time::SystemTime;
 
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -34,6 +35,39 @@ pub(crate) enum UpstreamContext {
 
 const DEFAULT_RETRY_AFTER_MS: u64 = 30_000;
 const MAX_UPSTREAM_RETRY_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn upstream_retry_after_ms(headers: &HeaderMap, now: SystemTime) -> u64 {
+    let Some(value) = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return DEFAULT_RETRY_AFTER_MS;
+    };
+
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        // Overflowing but syntactically valid numbers still hit the same cap.
+        return value
+            .bytes()
+            .fold(0u64, |seconds, digit| {
+                seconds
+                    .saturating_mul(10)
+                    .saturating_add(u64::from(digit - b'0'))
+            })
+            .saturating_mul(1000)
+            .min(MAX_UPSTREAM_RETRY_AFTER_MS);
+    }
+
+    httpdate::parse_http_date(value)
+        .map(|time| {
+            time.duration_since(now)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u128::from(MAX_UPSTREAM_RETRY_AFTER_MS)) as u64
+        })
+        .unwrap_or(DEFAULT_RETRY_AFTER_MS)
+}
 
 impl ApiErrorCode {
     pub(crate) const fn as_str(self) -> &'static str {
@@ -106,17 +140,7 @@ impl ApiError {
         context: UpstreamContext,
     ) -> Self {
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_ms = headers
-                .get(header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(|seconds| {
-                    seconds
-                        .saturating_mul(1000)
-                        .min(MAX_UPSTREAM_RETRY_AFTER_MS)
-                })
-                .unwrap_or(DEFAULT_RETRY_AFTER_MS);
-            return Self::rate_limited(retry_ms);
+            return Self::rate_limited(upstream_retry_after_ms(headers, SystemTime::now()));
         }
         match (context, status) {
             (UpstreamContext::Account, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
@@ -454,6 +478,35 @@ mod tests {
             )
             .retry_after_ms,
             Some(DEFAULT_RETRY_AFTER_MS)
+        );
+    }
+
+    #[test]
+    fn retry_after_http_dates_and_overflowing_delta_seconds_are_bounded() {
+        use std::time::Duration;
+
+        let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap()
+            + Duration::from_millis(250);
+        let mut headers = HeaderMap::new();
+        for (value, delay) in [
+            ("Sun, 06 Nov 1994 08:49:45 GMT", 7750),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 0),
+            ("Tue, 08 Nov 1994 08:49:37 GMT", MAX_UPSTREAM_RETRY_AFTER_MS),
+            (
+                "9999999999999999999999999999999999999",
+                MAX_UPSTREAM_RETRY_AFTER_MS,
+            ),
+            ("86401", MAX_UPSTREAM_RETRY_AFTER_MS),
+            ("0", 0),
+            ("+7", DEFAULT_RETRY_AFTER_MS),
+            ("invalid date", DEFAULT_RETRY_AFTER_MS),
+        ] {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static(value));
+            assert_eq!(upstream_retry_after_ms(&headers, now), delay, "{value}");
+        }
+        assert_eq!(
+            upstream_retry_after_ms(&HeaderMap::new(), now),
+            DEFAULT_RETRY_AFTER_MS
         );
     }
 
