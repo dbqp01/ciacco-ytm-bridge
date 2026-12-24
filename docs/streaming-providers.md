@@ -63,6 +63,15 @@ en health. Con `YTM_HOME_PROGRESS=1` y una sesión invitada estable, health de
 gestión anuncia `extensions: {"homeProgress":1}`. En caso contrario (incluido
 inicio de sesión pendiente) omite `extensions`. El probe público y el consumidor
 restringido nunca reciben ese descriptor ni detalles de cuenta/backend.
+Con el header de negociación `X-Ciacco-Home-Protocol: 2`, gestión en invitado
+estable recibe versión 2 y `homeGeneration`: identificador aleatorio opaco de
+64 hexadecimales minúsculos, asociado a la generación de autenticación y este
+proceso, solo en memoria. No es ni sustituye al Bearer. Se envía como
+`X-Ciacco-Home-Generation` en progress y fallback clásico condicional; la
+respuesta debe repetirlo, y el servidor comprueba generación/estado antes de
+leer caché, consultar y emitir el cuerpo. Health y respuesta condicional no se
+almacenan por intermediarios (`Cache-Control: no-store`). Un cambio de cuenta,
+reinicio o header inválido implica conflicto 409, no una consulta de nueva cuenta.
 
 Los errores HTTP conservan `error` para clientes v1 y añaden `code`
 camelCase y, cuando corresponde, `retryAfterMs`. Los códigos
@@ -87,12 +96,42 @@ de Home y Health y el Bearer de gestión; versión desconocida o ausencia implic
 el contrato `GET /v1/home` original. El fixture neutral compartido en
 [`fixtures/bridge-v1-contract.json`](../fixtures/bridge-v1-contract.json) fija
 ejemplos de health, errores y NDJSON para pruebas de interoperabilidad.
+El host v2 exige eco exacto y health final de la misma generación antes de
+publicar el snapshot; un fallback también queda condicionado a esa generación.
+Nunca cambia a una cuenta nueva en una solicitud obsoleta. V1 sigue compatible
+sin este identificador; una transición posterior al último control distribuido
+sigue requiriendo cancelación/eventos de navegación en la UI.
 
 POST /v1/streams/resolve acepta `forceRefresh: true` opcional para solicitar
 una resolución fresca del ID exacto; el contenido completo ya cacheado por
 una solicitud de gestión no necesita resolver URL. El proxy limita
 reintentos y no multiplica solicitudes ante 429. Refrescar no garantiza
 disponibilidad ni altera el permiso de acceso del proveedor.
+
+#### Calentamiento explícito de una pista
+
+POST `/v1/streams/warmup`, solo con Bearer de gestión, acepta
+`{"remoteId":"ID","quality":"high"}` (`quality` es opcional y usa la misma
+selección de archivo local que resolve). Devuelve HTTP 200
+`{"ok":true,"warmedBytes":262144}` cuando dispone de los primeros bytes
+validados de la pista; `warmedBytes` se limita a 256 KiB o al tamaño de
+la pista si es menor, y puede ser 0 si existe un archivo completo en media.
+No promete descargar el contenido completo, ni escribe archivos de audio.
+
+Es una petición aguardada y cancelable, sin cola ni tarea en segundo plano.
+Un cliente que deja de necesitar la siguiente pista debe cancelar la petición;
+el bridge limita el trabajo a seis segundos. Una segunda preparación simultánea,
+un objetivo ya activo o siete pistas vivas reciben un 503 local
+`upstreamUnavailable` con `Retry-After: 1` (`retryAfterMs: 1000`). El último
+slot queda reservado para reproducción; únicamente se pueden expulsar entradas
+inactivas. El prefijo reutiliza el mismo proxy, identidad de representación,
+validación Range y espera ante 429 que una solicitud de reproducción. Los
+errores de URL vencida y rate limit conservan su código tipado.
+
+El endpoint no es accesible al consumidor secundario de coincidencia de audio.
+No se precarga por reproducción, radio, búsqueda o navegación de forma
+autónoma; la integración del transporte del host que solicite y cancele este
+calentamiento queda pendiente.
 
 El proxy conserva hasta 8 instancias de pista; solo las inactivas se
 pueden expulsar. Cada pista admite 4 peticiones de rango simultáneas.
@@ -223,6 +262,9 @@ integrados, su directorio de recursos mediante `BINDGEN_EXTRA_CLANG_ARGS`.
 Los builds de escritorio no activan esa dependencia de compilación. El
 lockfile incluye su resolución, sin actualizar las versiones preexistentes.
 
+Consulta [la verificación de build Android y despliegue seguro](android-build.md)
+para los resultados de enlace cruzado y los límites de Android/Android TV.
+
 Para verificar el código sin empaquetarlo se usa `cargo check --locked --target
 <aarch64-linux-android | x86_64-linux-android>` (ejecutar por separado para cada
 triple). En compilación cruzada, `CC_<triple>` y `AR_<triple>` (guiones
@@ -250,3 +292,7 @@ binario (−31,16 %), memoria y latencias sintéticas, incluidas las regresiones
 pequeñas de seeks y los motivos para mantener los workers adaptativos.
 El [banco reproducible](../bench/README.md) no usa datos privados ni tráfico
 externo; no acredita latencia de Internet ni ejecución física Android/TV.
+
+La [caché pública de disco](public-cache.md) de Ola 4 conserva fichas de artista
+y letras invitadas exactas durante su TTL; no persiste consultas arbitrarias,
+cursores ni material de autenticación.

@@ -95,6 +95,17 @@ anuncia `extensions: {"homeProgress":1}` únicamente a gestión y cuando se
 cumplen esas mismas condiciones. Los probes públicos y restringidos no reciben
 esta extensión, estado de cuenta ni disponibilidad del backend. El valor es
 un entero de versión; su ausencia o un valor desconocido significa Home v1.
+En Ola 4 el cliente opta por v2 con `X-Ciacco-Home-Protocol: 2`. Health de
+gestión en invitado estable devuelve `extensions.homeProgress=2`,
+`authenticated:false` y `homeGeneration` de 64 hexadecimales minúsculos
+aleatorios. No se interpreta como credencial ni se registra/persiste; cambia en
+cada nueva generación y reinicio. Sin opt-in se sigue anunciando versión 1.
+V2 requiere `X-Ciacco-Home-Generation` en progress y en el eventual GET
+clásico. El bridge compara ese identificador con la generación activa antes
+de acceder a caché/construcción y al emitir el cuerpo; nunca deriva el fallback
+condicionado a una consulta personalizada. Los éxitos v2 repiten el header,
+`Cache-Control: no-store`; identificador inválido, repetido, obsoleto o sesión
+no invitada se rechazan con 409. Health tampoco se cachea.
 Devuelve NDJSON `application/x-ndjson`, `Cache-Control: no-store`,
 una pareja ordenada `{phase:"preview",feed:…}` y
 `{phase:"complete",feed:…}`, o solo complete si la caché ya está resuelta.
@@ -155,14 +166,19 @@ deja de ser invitado.
    una sola vez ante ausencia de extensión o respuesta 404/405/501 previa al
    stream. Ante truncación, transporte, respuesta NDJSON inválida o demás
    fallos elegibles se repite el health (hasta 1 s); solo se vuelve a Home v1
-   si sigue anunciando versión 1 invitado. Son terminales 401/403/409/429,
+   si sigue anunciando la misma versión; en v2 también debe coincidir el
+   identificador exacto. Los éxitos v2 exigen el eco y un health final de hasta
+   1 s con el mismo identificador; una respuesta v2 anunciada pero malformada
+   no degrada en silencio a v1. Son terminales 401/403/409/429,
    `authUnavailable`, 503 tipado con espera y cancelación. Se mantienen el
    Bearer, origen, permisos e InternetLease; no se ejecutan dos cargas Home
    concurrentes. El parser no publica preview: conserva el contrato de un
    único resultado final con las capas UI/FFI y no añade un identificador de
-   generación de cuenta en la respuesta host. El segundo probe mitiga un
-   cambio de sesión observable, no elimina carreras TOCTOU o cambios de
-   generación que regresan al mismo estado. La cancelación de navegación y
+   generación de cuenta en la respuesta host a UI. V2 rechaza un cambio de
+   generación incluso si vuelve a invitado antes del re-probe (ABA) y evita
+   fallback a otra cuenta entre revalidación y solicitud. No garantiza que
+   el estado no cambie después del último control distribuido; v1 conserva
+   la mitigación de estado observable sin garantía de época. La cancelación de navegación y
    publicación incremental requieren el contrato de eventos pendiente.
 
 ## 4. Radio, preferencias y transición local
@@ -243,3 +259,58 @@ verificar compilación/enlazado y ejecución del servicio en Linux/macOS/Android
 TV, rutas y permisos en dispositivos reales, y señales Unix (SIGTERM,
 Ctrl+C); Android Clippy cruzado no verifica esas operaciones. No se ha
 modificado el perfil Release ni las dependencias en esta ola.
+
+## Ola 4: importación nativa y verificación
+
+En el host MIT, `plugins::parse_playlist_import` analiza M3U/M3U8, CSV
+(Exportify o genérico) y JSON estructurado. Conserva ocurrencias, metadata,
+ISRC explícito y procedencia; los enlaces públicos reconocidos solo se
+convierten en referencias de proveedor/ID. No abre rutas M3U ni hace fetch
+arbitrario. Los límites de entrada son 4 MiB, 10.000 ocurrencias, 64 campos
+CSV y 16 KiB por campo. HLS y referencias inseguras se rechazan.
+
+`PluginManager::preview_playlist_import_matches` entrega resultados tipados
+por pista (exactos local/remoto, probables con puntuación y motivos, o sin
+coincidencia). Prioriza catálogo local con metadatos corroborados y consulta
+solo proveedores explícitos autorizados cuando falta una coincidencia local
+alta. El presupuesto es 4 proveedores/64 intentos de autorización, una
+página/32 resultados por proveedor; no inicia servicios ni obtiene audio.
+La puntuación es heurística, no probabilidad calibrada. Las variantes y
+contradicciones limitan el score. ISRC exacto exige que ambas partes lo
+proporcionen y que no haya conflicto fuerte. Los modelos `Track` y
+`PluginTrack` actuales no lo exponen, por lo cual esta ruta nativa no inventa
+identidades exactas de metadatos. No se persisten playlists ni asociaciones
+sin una decisión posterior, y no se modificaron UI/FFI ni la base de datos.
+
+### Gates finales
+
+- Bridge base `6ae1a45`: `git diff --check`, `cargo fmt -- --check`,
+  `cargo clippy --all-targets --locked -- -D warnings` (10,30 s) y
+  `cargo test --locked` (121 correctas / 0 fallos / 0 ignoradas, 1,76 s
+  de tests y 49,90 s total): exit 0.
+- Bridge Android NDK 30.0.16248370/API 21: `cargo build --release --locked
+  --target aarch64-linux-android` enlazado real, exit 0, 55,86 s, 13.526.952
+  bytes frente a 13.198.168 de referencia (+2,49 %). Detalle ELF, SHA y
+  reproducción: [android-build.md](android-build.md).
+- Host base `2fe70857` con Ola 3 local: formato scoped de todos los Rust
+  tocados, `git diff --check -- crates/ciacco-core/src/plugins/`,
+  `cargo clippy -p ciacco-core --locked -- -D warnings` (7,20 s) y
+  `cargo test -p ciacco-core --locked --lib plugins::` (110 correctas,
+  0 fallos, 0 ignoradas, 506 filtradas; 4,40 s de tests, 50,35 s total):
+  exit 0. Dos avisos preexistentes de `vendor/cpal` no modificados. Un
+  intento concurrente tuvo un fallo de fixture SQLite corregido y un
+  timeout del test histórico de cancelación; sin modificar ese test,
+  la suite completa de plugins pasó al repetirla sin otro build simultáneo.
+- Fixture neutral en ambos repos es byte-idéntico: SHA-256
+  `92af63696b47a7e765417d4f1cecdce296cfe42cc5d7fd3286fb12cd7beddf1a`
+  (verificado directamente en las dos copias).
+- Revisión adversarial final sin bloqueantes; corrigió clasificación de
+  rutas no locales, campo real lossless de cache, permisos privados Unix y
+  generación durante logout. No cambió Cargo.toml/Cargo.lock del bridge ni
+  los archivos protegidos del host; ambos árboles quedaron sin commit/push.
+
+Ola 5: conectar warmup desde el transporte autorizado y medir latencia real
+local↔streaming con fixtures, integrar la decisión/confirmación de playlist
+con los APIs de biblioteca/FFI/UI fuera del alcance actual, ampliar evidencia
+ISRC explícita y probar ejecución física en Android/TV y Unix. No se afirma
+una mejora real de latencia de Internet ni se probaron sesiones personales.

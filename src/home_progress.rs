@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::{stream, StreamExt};
 use rustypipe::model::TrackItem;
@@ -22,6 +22,116 @@ const MAX_SHELVES: usize = 32;
 const MAX_ROWS: usize = 256;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 pub(super) const PROTOCOL_VERSION: u32 = 1;
+pub(super) const CONDITIONAL_PROTOCOL_VERSION: u32 = 2;
+pub(super) const PROTOCOL_HEADER: &str = "x-ciacco-home-protocol";
+pub(super) const GENERATION_HEADER: &str = "x-ciacco-home-generation";
+
+/// Ephemeral opaque token for one guest auth epoch in this process. Never a bearer.
+#[derive(Default)]
+pub(super) struct GenerationToken(std::sync::Mutex<Option<(u64, String)>>);
+
+pub(super) struct GenerationPermit {
+    epoch: u64,
+    token: String,
+}
+
+fn conflict() -> ApiError {
+    error(StatusCode::CONFLICT, "homeProgressGuestOnly")
+}
+
+fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let all = headers.get_all(name);
+    let mut values = all.iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+pub(super) fn protocol_requested(headers: &HeaderMap) -> Option<u32> {
+    if !headers.contains_key(PROTOCOL_HEADER) {
+        Some(PROTOCOL_VERSION)
+    } else if one_header(headers, PROTOCOL_HEADER) == Some("2") {
+        Some(CONDITIONAL_PROTOCOL_VERSION)
+    } else {
+        None
+    }
+}
+
+fn valid_generation_token(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(super) fn generation_token(state: &AppState, epoch: u64) -> Option<String> {
+    if !available(state, epoch) {
+        return None;
+    }
+    let mut token = state
+        .home_generation
+        .0
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if !available(state, epoch) {
+        return None;
+    }
+    if token
+        .as_ref()
+        .is_none_or(|(generation, _)| *generation != epoch)
+    {
+        *token = Some((epoch, super::generate_token().ok()?));
+    }
+    available(state, epoch).then(|| token.as_ref().unwrap().1.clone())
+}
+
+/// Validate a conditional request before reading cached content or starting any build.
+/// The caller must already have passed local authorization.
+pub(super) fn requested_generation(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<GenerationPermit>, ApiError> {
+    if !headers.contains_key(GENERATION_HEADER) {
+        if headers.contains_key(PROTOCOL_HEADER) {
+            return Err(conflict());
+        }
+        return Ok(None);
+    }
+    if !super::bearer_authorized(&state.bearer_token, headers) {
+        return Err(ApiError::forbidden("The audio-matching credential permits health, search, stream resolution and audio only"));
+    }
+    if headers.contains_key(PROTOCOL_HEADER)
+        && protocol_requested(headers) != Some(CONDITIONAL_PROTOCOL_VERSION)
+    {
+        return Err(conflict());
+    }
+    let candidate = one_header(headers, GENERATION_HEADER)
+        .filter(|token| valid_generation_token(token))
+        .ok_or_else(conflict)?;
+    let epoch = state.auth_generation.load(Ordering::Acquire);
+    let token = state
+        .home_generation
+        .0
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if !available(state, epoch)
+        || !token
+            .as_ref()
+            .is_some_and(|(generation, issued)| *generation == epoch && issued == candidate)
+    {
+        return Err(conflict());
+    }
+    Ok(Some(GenerationPermit {
+        epoch,
+        token: candidate.to_owned(),
+    }))
+}
+
+fn echo_generation(response: &mut Response, permit: &GenerationPermit) {
+    response.headers_mut().insert(
+        GENERATION_HEADER,
+        HeaderValue::from_str(&permit.token).expect("validated generation header"),
+    );
+}
 
 pub(super) struct DeferredHomeTracks {
     pub(super) shelf_id: &'static str,
@@ -100,14 +210,7 @@ impl PreparedHome {
 }
 
 fn ensure_guest(state: &AppState, generation: u64) -> io::Result<()> {
-    let runtime = state
-        .auth
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.has_session()
-        || runtime.state == "pending"
-        || state.auth_generation.load(Ordering::Acquire) != generation
-    {
+    if !state.stable_guest_current(generation) {
         Err(io::Error::other(
             "Home progress requires the same guest session",
         ))
@@ -267,29 +370,100 @@ where
     F: Future<Output = Result<PreparedHome, ApiError>>,
 {
     check_auth(&state, &headers)?;
+    let permit = requested_generation(&state, &headers)?;
     if !state.home_progress_enabled {
         return Err(error(StatusCode::NOT_FOUND, "homeProgressUnavailable"));
     }
-    let generation = state.auth_generation.load(Ordering::Acquire);
+    let generation = permit.as_ref().map_or_else(
+        || state.auth_generation.load(Ordering::Acquire),
+        |permit| permit.epoch,
+    );
     let active_guest = || {
         ensure_guest(&state, generation)
             .map_err(|_| error(StatusCode::CONFLICT, "homeProgressGuestOnly"))
     };
     active_guest()?;
-    if let Some(feed) = read_completed(&state, generation) {
+    let mut response = if let Some(feed) = read_completed(&state, generation) {
         let prepared = PreparedHome {
             feed,
             deferred: Vec::new(),
             budget: HomeEnrichmentBudget::new(Duration::ZERO),
             cacheable: true,
         };
-        return finished_response(Arc::clone(&state), generation, prepared, false);
+        finished_response(Arc::clone(&state), generation, prepared, false)?
+    } else {
+        let result = build(Arc::clone(&state)).await;
+        active_guest()?;
+        // Preserve actionable source errors, particularly a typed 429 and retry delay.
+        let prepared = result?;
+        finished_response(Arc::clone(&state), generation, prepared, true)?
+    };
+    if let Some(permit) = &permit {
+        active_guest()?;
+        echo_generation(&mut response, permit);
     }
-    let result = build(Arc::clone(&state)).await;
-    active_guest()?;
-    // Preserve actionable source errors, particularly a typed 429 and retry delay.
-    let prepared = result?;
-    finished_response(Arc::clone(&state), generation, prepared, true)
+    Ok(response)
+}
+
+/// Classic JSON fallback bound to the previously negotiated guest epoch. It
+/// never touches the account-mode Home path, even if the account changes.
+pub(super) async fn conditional_classic(
+    state: Arc<AppState>,
+    permit: GenerationPermit,
+) -> Result<Response, ApiError> {
+    conditional_classic_with(state, permit, |state| build_home(state, true)).await
+}
+
+async fn conditional_classic_with<F>(
+    state: Arc<AppState>,
+    permit: GenerationPermit,
+    build: impl FnOnce(Arc<AppState>) -> F,
+) -> Result<Response, ApiError>
+where
+    F: Future<Output = Result<PreparedHome, ApiError>>,
+{
+    let epoch = permit.epoch;
+    ensure_guest(&state, epoch).map_err(|_| conflict())?;
+    let (feed, cacheable) = if let Some(feed) = read_completed(&state, epoch) {
+        (feed, false)
+    } else {
+        let result = build(Arc::clone(&state)).await;
+        ensure_guest(&state, epoch).map_err(|_| conflict())?;
+        let prepared = result?;
+        let cacheable = prepared.cacheable;
+        let feed = prepared
+            .complete(&state, epoch)
+            .await
+            .map_err(|_| conflict())?;
+        (feed, cacheable)
+    };
+    let encoded = serde_json::to_vec(&feed).map_err(ApiError::bad_gateway)?;
+    ensure_guest(&state, epoch).map_err(|_| conflict())?;
+    let body = stream::once(async move {
+        ensure_guest(&state, epoch)?;
+        if cacheable {
+            let mut cache = state
+                .home_progress_cache
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            ensure_guest(&state, epoch)?;
+            *cache = Some((
+                epoch,
+                CachedHome {
+                    feed,
+                    at: Instant::now(),
+                },
+            ));
+        }
+        Ok::<_, io::Error>(Bytes::from(encoded))
+    });
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(body))
+        .expect("static conditional Home response headers");
+    echo_generation(&mut response, &permit);
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -362,6 +536,130 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
         headers
+    }
+
+    fn conditional_auth(token: &str) -> HeaderMap {
+        let mut headers = auth();
+        headers.insert(GENERATION_HEADER, HeaderValue::from_str(token).unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    async fn opaque_generation_is_epoch_scoped_and_malformed_requests_fail_before_build() {
+        let state = state(true);
+        let token = generation_token(&state, 0).unwrap();
+        assert!(valid_generation_token(&token));
+        assert_eq!(generation_token(&state, 0).as_deref(), Some(token.as_str()));
+        assert!(requested_generation(&state, &auth()).unwrap().is_none());
+        let permit = requested_generation(&state, &conditional_auth(&token))
+            .unwrap()
+            .unwrap();
+        assert_eq!(permit.epoch, 0);
+        for invalid in ["short".to_owned(), "A".repeat(64), "z".repeat(64)] {
+            let error = handle_with(state.clone(), conditional_auth(&invalid), |_| async {
+                panic!("malformed generation must not build Home")
+            })
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error.status, StatusCode::CONFLICT);
+        }
+        let mut duplicate = conditional_auth(&token);
+        duplicate.append(GENERATION_HEADER, HeaderValue::from_str(&token).unwrap());
+        assert_eq!(
+            requested_generation(&state, &duplicate)
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::CONFLICT
+        );
+        let mut missing = auth();
+        missing.insert(PROTOCOL_HEADER, HeaderValue::from_static("2"));
+        assert_eq!(
+            requested_generation(&state, &missing).err().unwrap().status,
+            StatusCode::CONFLICT
+        );
+
+        // Same observable guest state, but the account epoch changed twice.
+        state.auth_generation.fetch_add(2, Ordering::AcqRel);
+        let error = handle_with(state.clone(), conditional_auth(&token), |_| async {
+            panic!("stale generation must not build Home")
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        let replacement = generation_token(&state, 2).unwrap();
+        assert_ne!(replacement, token);
+        let other_process = self::state(true);
+        assert_eq!(
+            requested_generation(&other_process, &conditional_auth(&replacement))
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::CONFLICT
+        );
+        assert_ne!(generation_token(&other_process, 0).unwrap(), replacement);
+    }
+
+    #[tokio::test]
+    async fn generation_is_echoed_on_progress_and_classic_but_checks_emission_and_build() {
+        let state = state(true);
+        let token = generation_token(&state, 0).unwrap();
+        let progress = handle_with(state.clone(), conditional_auth(&token), |_| async {
+            Ok(pending())
+        })
+        .await
+        .unwrap();
+        assert_eq!(progress.headers()[GENERATION_HEADER], token.as_str());
+        let mut body = progress.into_body().into_data_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        state.auth_generation.fetch_add(1, Ordering::AcqRel);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(read_completed(&state, 1).is_none());
+
+        let token = generation_token(&state, 1).unwrap();
+        let permit = requested_generation(&state, &conditional_auth(&token))
+            .unwrap()
+            .unwrap();
+        let classic = conditional_classic_with(state.clone(), permit, |_| async { Ok(pending()) })
+            .await
+            .unwrap();
+        assert_eq!(classic.headers()[GENERATION_HEADER], token.as_str());
+        assert_eq!(classic.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(classic.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = axum::body::to_bytes(classic.into_body(), MAX_RECORD_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::to_value(fixture()).unwrap()
+        );
+        assert!(read_completed(&state, 1).is_some());
+
+        // Cached response checked again when actually emitted, not just prepared.
+        let permit = requested_generation(&state, &conditional_auth(&token))
+            .unwrap()
+            .unwrap();
+        let classic = conditional_classic_with(state.clone(), permit, |_| async {
+            panic!("warm conditional cache must not build")
+        })
+        .await
+        .unwrap();
+        state.auth_generation.fetch_add(1, Ordering::AcqRel);
+        assert!(axum::body::to_bytes(classic.into_body(), MAX_RECORD_BYTES)
+            .await
+            .is_err());
+        let token = generation_token(&state, 2).unwrap();
+        let permit = requested_generation(&state, &conditional_auth(&token))
+            .unwrap()
+            .unwrap();
+        let result = conditional_classic_with(state.clone(), permit, |state| async move {
+            state.auth_generation.fetch_add(1, Ordering::AcqRel);
+            Ok(pending())
+        })
+        .await;
+        assert_eq!(result.err().unwrap().status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

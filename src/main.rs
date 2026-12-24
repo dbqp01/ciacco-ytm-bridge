@@ -6,6 +6,7 @@ mod credential;
 mod home_budget;
 mod home_progress;
 mod pagination;
+mod persistent_cache;
 mod public_cache;
 
 use std::collections::{HashMap, HashSet};
@@ -62,6 +63,7 @@ const AUDIO_FULL_BODY_MAX_BYTES: u64 = 1024 * 1024;
 const AUDIO_TRACK_CACHE_CAP: usize = 8;
 const AUDIO_RANGE_CONCURRENCY: usize = 4;
 const AUDIO_RESOLUTION_BACKOFF: Duration = Duration::from_secs(2);
+const AUDIO_WARMUP_TIMEOUT: Duration = Duration::from_secs(6);
 const PREFERRED_AUDIO_ITAG: u32 = 251;
 const FALLBACK_AUDIO_ITAG: u32 = 140;
 const PAGE_CACHE_CAP: usize = 256;
@@ -124,17 +126,20 @@ struct AppState {
     has_cookie: AtomicBool,
     has_oauth: AtomicBool,
     auth_generation: AtomicU64,
+    home_generation: home_progress::GenerationToken,
     auth: Mutex<AuthRuntime>,
     yt_dlp_bin: Option<PathBuf>,
     http: reqwest::Client,
     cache_dir: PathBuf,
     bind_addr: SocketAddr,
     audio_tracks: Mutex<HashMap<String, CachedAudioTrack>>,
+    audio_warmup_slot: tokio::sync::Semaphore,
     #[cfg(test)]
     fixture_audio_resolver_attempts: Option<AtomicU64>,
     page_cache: Mutex<HashMap<String, PageChain>>,
     public_artist_tracks: PublicResponses<CachedArtistTracks>,
     public_lyrics: PublicResponses<Value>,
+    public_disk: persistent_cache::PublicDisk,
     search_cache: Mutex<HashMap<String, CachedSearch>>,
     home_cache: Mutex<Option<(u64, CachedHome)>>,
     home_progress_enabled: bool,
@@ -176,6 +181,10 @@ impl AuthRuntime {
             ..Self::idle()
         }
     }
+
+    fn stable_guest(&self) -> bool {
+        self.state == "idle"
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,6 +207,16 @@ impl AppState {
 
     fn has_session(&self) -> bool {
         self.has_cookie() || self.has_oauth.load(Ordering::Acquire)
+    }
+
+    fn stable_guest_current(&self, generation: u64) -> bool {
+        let runtime = self
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runtime.stable_guest()
+            && !self.has_session()
+            && self.auth_generation.load(Ordering::Acquire) == generation
     }
 
     fn auth_status(&self) -> AuthStatus {
@@ -243,6 +262,77 @@ impl AppState {
             } else {
                 runtime.error.clone()
             },
+        }
+    }
+}
+
+/// Invalidate the old epoch before clearing credentials, and keep the new
+/// guest epoch unavailable until logout and local cleanup have settled. An
+/// interrupted logout is explicitly failed, not stuck "logging out" nor idle.
+struct LogoutTransition<'a> {
+    state: &'a AppState,
+    epoch: u64,
+    settled: bool,
+}
+
+impl<'a> LogoutTransition<'a> {
+    fn begin(state: &'a AppState) -> Result<Self, ApiError> {
+        let mut runtime = state.auth.lock().unwrap_or_else(|err| err.into_inner());
+        if runtime.state == "loggingOut" {
+            return Err(ApiError::auth_unavailable());
+        }
+        if let Some(task) = runtime.task.take() {
+            task.abort();
+        }
+        let epoch = state.auth_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *runtime = AuthRuntime {
+            state: "loggingOut".into(),
+            ..AuthRuntime::idle()
+        };
+        state.has_oauth.store(false, Ordering::Release);
+        state.has_cookie.store(false, Ordering::Release);
+        drop(runtime);
+        clear_personalized_caches(state);
+        Ok(Self {
+            state,
+            epoch,
+            settled: false,
+        })
+    }
+
+    fn settle(&mut self, success: bool) {
+        // Keep the gate closed until cleanup finishes; never hold the auth
+        // lock while acquiring another cache lock.
+        clear_personalized_caches(self.state);
+        let mut runtime = self
+            .state
+            .auth
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if runtime.state == "loggingOut"
+            && self.state.auth_generation.load(Ordering::Acquire) == self.epoch
+        {
+            self.state.auth_generation.fetch_add(1, Ordering::SeqCst);
+            *runtime = if success {
+                AuthRuntime::idle()
+            } else {
+                AuthRuntime {
+                    state: "failed".into(),
+                    error: Some(
+                        "No se pudo confirmar el cierre de sesión. Inténtalo de nuevo.".into(),
+                    ),
+                    ..AuthRuntime::idle()
+                }
+            };
+        }
+        self.settled = true;
+    }
+}
+
+impl Drop for LogoutTransition<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(false);
         }
     }
 }
@@ -682,6 +772,21 @@ struct ResolveRequest {
     quality: Option<String>,
     #[serde(default)]
     force_refresh: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WarmupRequest {
+    remote_id: String,
+    #[serde(default)]
+    quality: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WarmupResponse {
+    ok: bool,
+    warmed_bytes: u64,
 }
 
 fn now_unix() -> u64 {
@@ -2112,7 +2217,10 @@ fn home_cache_put(state: &AppState, feed: &PluginHomeFeed, generation: u64) -> b
     true
 }
 
-async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
+async fn health(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (HeaderMap, Json<Value>) {
     let mut body = json!({
         "ok": true,
         "status": "ok",
@@ -2133,10 +2241,27 @@ async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
             && auth.state != "pending"
             && home_progress::available(&state, generation)
         {
-            body["extensions"] = json!({ "homeProgress": home_progress::PROTOCOL_VERSION });
+            match home_progress::protocol_requested(&headers) {
+                Some(home_progress::PROTOCOL_VERSION) => {
+                    body["extensions"] = json!({ "homeProgress": home_progress::PROTOCOL_VERSION });
+                }
+                Some(home_progress::CONDITIONAL_PROTOCOL_VERSION) => {
+                    if let Some(token) = home_progress::generation_token(&state, generation) {
+                        body["extensions"] =
+                            json!({ "homeProgress": home_progress::CONDITIONAL_PROTOCOL_VERSION });
+                        body["homeGeneration"] = json!(token);
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    Json(body)
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    (response_headers, Json(body))
 }
 
 fn clear_personalized_caches(state: &AppState) {
@@ -2171,19 +2296,26 @@ async fn auth_start_device(
     if state.has_session() {
         return Ok(Json(state.auth_status()));
     }
-    let already_pending = {
+    let (already_pending, starting_epoch) = {
         let mut runtime = state
             .auth
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if runtime.state == "pending" && runtime.user_code.is_some() {
+        if runtime.state == "loggingOut" {
+            return Err(ApiError::auth_unavailable());
+        }
+        let already_pending = if runtime.state == "pending" && runtime.user_code.is_some() {
             true
         } else {
             if let Some(task) = runtime.task.take() {
                 task.abort();
             }
             false
-        }
+        };
+        (
+            already_pending,
+            state.auth_generation.load(Ordering::Acquire),
+        )
     };
     if already_pending {
         return Ok(Json(state.auth_status()));
@@ -2193,12 +2325,19 @@ async fn auth_start_device(
     let verification_url = code.verification_url.clone();
     let user_code = code.user_code.clone();
     let expires_in = code.expires_in;
-    let generation = state.auth_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    {
+    let generation = {
         let mut runtime = state
             .auth
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A device-code request started before logout must never publish a
+        // pending login into the logout epoch after its network await.
+        if runtime.state == "loggingOut"
+            || state.auth_generation.load(Ordering::Acquire) != starting_epoch
+        {
+            return Err(ApiError::auth_unavailable());
+        }
+        let generation = state.auth_generation.fetch_add(1, Ordering::SeqCst) + 1;
         *runtime = AuthRuntime {
             state: "pending".to_string(),
             verification_url: Some(verification_url),
@@ -2207,7 +2346,8 @@ async fn auth_start_device(
             error: None,
             task: None,
         };
-    }
+        generation
+    };
 
     let rp = state.rp.clone();
     let worker_state = Arc::clone(&state);
@@ -2251,7 +2391,8 @@ async fn auth_start_device(
             .auth
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if runtime.state == "pending" {
+        if runtime.state == "pending" && state.auth_generation.load(Ordering::Acquire) == generation
+        {
             runtime.task = Some(task);
         } else {
             task.abort();
@@ -2265,29 +2406,33 @@ async fn auth_logout(
     headers: HeaderMap,
 ) -> Result<Json<AuthStatus>, ApiError> {
     check_auth(&state, &headers)?;
-    state.auth_generation.fetch_add(1, Ordering::SeqCst);
-    {
-        let mut runtime = state
-            .auth
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(task) = runtime.task.take() {
-            task.abort();
-        }
-        *runtime = AuthRuntime::idle();
-    }
-    // Stop using credentials for new requests before waiting on logout.
-    state.has_oauth.store(false, Ordering::Release);
-    state.has_cookie.store(false, Ordering::Release);
-    let _ = state.rp.user_auth_logout().await;
-    let _ = state.rp.user_auth_remove_cookie().await;
+    let mut transition = LogoutTransition::begin(&state)?;
+    // Revoke the restricted token before the first cancellation point.
+    let revocation = revoke_compatibility_access(&state);
+    let oauth_error = logout_error(state.rp.user_auth_logout().await);
+    let cookie_error = logout_error(state.rp.user_auth_remove_cookie().await);
     let copy_removal = remove_cookie_copy(&state.cache_dir);
-    state.auth_generation.fetch_add(1, Ordering::SeqCst);
-    clear_personalized_caches(&state);
-    revoke_compatibility_access(&state).map_err(ApiError::bad_gateway)?;
+    transition.settle(
+        oauth_error.is_none()
+            && cookie_error.is_none()
+            && revocation.is_ok()
+            && copy_removal.is_ok(),
+    );
+    if let Some(error) = oauth_error.or(cookie_error) {
+        return Err(error);
+    }
+    revocation.map_err(ApiError::bad_gateway)?;
     copy_removal
         .map_err(|e| ApiError::bad_gateway(format!("Failed removing optional cookie copy: {e}")))?;
     Ok(Json(state.auth_status()))
+}
+
+fn logout_error(result: Result<(), rustypipe::error::Error>) -> Option<ApiError> {
+    use rustypipe::error::{AuthError, Error};
+    match result {
+        Ok(()) | Err(Error::Auth(AuthError::NoLogin)) => None,
+        Err(error) => Some(account_error(error)),
+    }
 }
 
 async fn collect_home_paginator<T: FromYtItem + Send>(
@@ -2573,10 +2718,13 @@ where
 async fn home(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<Json<PluginHomeFeed>, ApiError> {
+) -> Result<Response, ApiError> {
     check_auth(&state, &headers)?;
+    if let Some(permit) = home_progress::requested_generation(&state, &headers)? {
+        return home_progress::conditional_classic(state, permit).await;
+    }
     if let Some(feed) = home_cache_get(&state) {
-        return Ok(Json(feed));
+        return Ok(Json(feed).into_response());
     }
     let generation = state.auth_generation.load(Ordering::Acquire);
     let prepared = build_home(Arc::clone(&state), false).await?;
@@ -2585,7 +2733,7 @@ async fn home(
     {
         return Err(ApiError::auth_unavailable());
     }
-    Ok(Json(prepared.feed))
+    Ok(Json(prepared.feed).into_response())
 }
 
 fn home_catalog_query(rp: &RustyPipe, guest_only: bool) -> rustypipe::client::RustyPipeQuery {
@@ -3571,10 +3719,29 @@ async fn get_artist(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&state, &headers)?;
-    let generation = state.auth_generation.load(Ordering::Acquire);
+    let initial_generation = state.auth_generation.load(Ordering::Acquire);
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid artist id"))?;
+    let origin = format!("http://{}", public_host_port(state.bind_addr));
+    let guest_at_start = disk_guest_current(&state, initial_generation);
+    if guest_at_start {
+        if let Some(value) = state
+            .public_disk
+            .get(
+                persistent_cache::Kind::Artist,
+                id,
+                &origin,
+                disk_guest_guard(&state, initial_generation),
+            )
+            .await
+        {
+            if disk_guest_current(&state, initial_generation) {
+                return Ok(Json(value));
+            }
+        }
+    }
     let (artist, used_auth) = music_artist_with_session(&state, id).await?;
-    let generation = used_auth.then_some(generation);
+    let persist = guest_at_start && !used_auth && artist.id == id;
+    let generation = used_auth.then_some(initial_generation);
     check_page_epoch(&state, generation)?;
 
     let artist_meta = PluginArtist {
@@ -3596,19 +3763,45 @@ async fn get_artist(
         .map(|a| map_artist_item(&state, a))
         .collect();
 
-    account_checked_json(
-        &state,
-        generation,
-        json!({
-            "artist": artist_meta,
-            "description": artist.description,
-            "tracks": tracks,
-            "albums": albums,
-            "playlists": playlists,
-            "similarArtists": similar,
-            "radioId": artist.radio_id,
-        }),
-    )
+    let response = json!({
+        "artist": artist_meta,
+        "description": artist.description,
+        "tracks": tracks,
+        "albums": albums,
+        "playlists": playlists,
+        "similarArtists": similar,
+        "radioId": artist.radio_id,
+    });
+    if persist && disk_guest_current(&state, initial_generation) {
+        state.public_disk.put(
+            persistent_cache::Kind::Artist,
+            id,
+            &origin,
+            &response,
+            disk_guest_guard(&state, initial_generation),
+        );
+    }
+    account_checked_json(&state, generation, response)
+}
+
+fn disk_guest_current(state: &AppState, generation: u64) -> bool {
+    if state.auth_generation.load(Ordering::Acquire) != generation || state.has_session() {
+        return false;
+    }
+    state.auth.try_lock().is_ok_and(|runtime| {
+        runtime.stable_guest()
+            && state.auth_generation.load(Ordering::Acquire) == generation
+            && !state.has_session()
+    })
+}
+
+fn disk_guest_guard(state: &Arc<AppState>, generation: u64) -> persistent_cache::Guard {
+    let state = Arc::downgrade(state);
+    Box::new(move || {
+        state
+            .upgrade()
+            .is_some_and(|state| disk_guest_current(&state, generation))
+    })
 }
 
 fn artist_tracks_playlist_id(raw: Option<&str>) -> Result<Option<&str>, String> {
@@ -3836,12 +4029,31 @@ async fn get_lyrics(
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&state, &headers)?;
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid track id"))?;
+    let generation = state.auth_generation.load(Ordering::Acquire);
+    let origin = format!("http://{}", public_host_port(state.bind_addr));
     let response = state
         .public_lyrics
         .get_or_load(id.to_owned(), id, lyrics_fit_cache, || async {
             // Unlike account collections, lyrics are always fetched as a guest.
+            if disk_guest_current(&state, generation) {
+                if let Some(value) = state
+                    .public_disk
+                    .get(
+                        persistent_cache::Kind::Lyrics,
+                        id,
+                        &origin,
+                        disk_guest_guard(&state, generation),
+                    )
+                    .await
+                {
+                    if disk_guest_current(&state, generation) {
+                        return Ok(value);
+                    }
+                }
+            }
             let query = state.rp.query().unauthenticated();
             let details = query.music_details(id).await.map_err(guest_error)?;
+            let exact = details.track.id == id;
             let lyrics_id = details
                 .lyrics_id
                 .ok_or_else(|| ApiError::not_found("Track has no lyrics"))?;
@@ -3849,10 +4061,20 @@ async fn get_lyrics(
                 .music_lyrics(lyrics_id.as_str())
                 .await
                 .map_err(guest_error)?;
-            Ok::<_, ApiError>(json!({
+            let response = json!({
                 "body": lyrics.body,
                 "footer": lyrics.footer,
-            }))
+            });
+            if exact && disk_guest_current(&state, generation) {
+                state.public_disk.put(
+                    persistent_cache::Kind::Lyrics,
+                    id,
+                    &origin,
+                    &response,
+                    disk_guest_guard(&state, generation),
+                );
+            }
+            Ok::<_, ApiError>(response)
         })
         .await?;
     Ok(Json(response))
@@ -4056,7 +4278,39 @@ fn local_audio_stream(
 }
 
 fn audio_track_for(state: &AppState, remote_id: &str) -> Result<Arc<ProxyTrack>, ApiError> {
+    admitted_audio_track(state, remote_id, false)
+}
+
+fn audio_proxy_busy() -> ApiError {
+    ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: api_error::ApiErrorCode::UpstreamUnavailable,
+        message: "Audio proxy is busy; retry shortly".into(),
+        retry_after_ms: Some(1_000),
+    }
+}
+
+fn admitted_audio_track(
+    state: &AppState,
+    remote_id: &str,
+    warmup: bool,
+) -> Result<Arc<ProxyTrack>, ApiError> {
     let mut map = state.audio_tracks.lock().unwrap();
+    if warmup {
+        // Preserve one live-track slot for an actual playback request. Never
+        // make foreground playback compete with a warmup of the same live track.
+        let live = map
+            .values()
+            .filter(|entry| Arc::strong_count(&entry.track) > 1)
+            .count();
+        if live >= AUDIO_TRACK_CACHE_CAP - 1
+            || map
+                .get(remote_id)
+                .is_some_and(|entry| Arc::strong_count(&entry.track) > 1)
+        {
+            return Err(audio_proxy_busy());
+        }
+    }
     if let Some(entry) = map.get_mut(remote_id) {
         entry.last_used = Instant::now();
         return Ok(Arc::clone(&entry.track));
@@ -4069,12 +4323,7 @@ fn audio_track_for(state: &AppState, remote_id: &str) -> Result<Arc<ProxyTrack>,
             .filter(|(_, entry)| Arc::strong_count(&entry.track) == 1)
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| key.clone())
-            .ok_or_else(|| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: api_error::ApiErrorCode::UpstreamUnavailable,
-                message: "Audio proxy is busy; retry shortly".into(),
-                retry_after_ms: Some(1_000),
-            })?;
+            .ok_or_else(audio_proxy_busy)?;
         map.remove(&oldest);
     }
     let track = Arc::new(ProxyTrack::new(remote_id));
@@ -5634,6 +5883,67 @@ async fn resolve_stream(
     Ok(Json(local_audio_stream(&state, remote_id, &meta, &token)))
 }
 
+async fn warmup_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WarmupRequest>,
+) -> Result<Json<WarmupResponse>, ApiError> {
+    let (scope, _) = resolve_caller(&state, &headers)?;
+    if scope != caller_auth::AccessScope::Manage {
+        return Err(ApiError::forbidden(
+            "Only the management credential permits stream warmup",
+        ));
+    }
+    let remote_id = sanitize_remote_id(&req.remote_id)
+        .ok_or_else(|| ApiError::bad_request("Invalid remoteId"))?;
+    let prefer_low = req
+        .quality
+        .as_deref()
+        .is_some_and(|q| q.eq_ignore_ascii_case("low"));
+    let filename = media_filename(remote_id, prefer_low);
+    let cached_path = state.cache_dir.join("media").join(filename);
+    if tokio::fs::metadata(&cached_path)
+        .await
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return Ok(Json(WarmupResponse {
+            ok: true,
+            warmed_bytes: 0,
+        }));
+    }
+    // No queue, no detached task: cancellation of the HTTP request drops the
+    // whole operation, including the warmup, resolve and per-range permits.
+    let _slot = state
+        .audio_warmup_slot
+        .try_acquire()
+        .map_err(|_| audio_proxy_busy())?;
+    let track = admitted_audio_track(&state, remote_id, true)?;
+    let warmed_bytes = tokio::time::timeout(AUDIO_WARMUP_TIMEOUT, async {
+        let meta = resolve_track_meta(&track, &state, false).await?;
+        let target = meta.total_len.min(AUDIO_CHUNK_BYTES);
+        if target == 0 {
+            return Err(ApiError::upstream_unavailable());
+        }
+        loop {
+            let cached = track.cache.lock().await.bytes.len() as u64;
+            if cached >= target {
+                return Ok(target);
+            }
+            // Same validated range and prefix fill path as playback. Only a
+            // complete bounded range may enter the shared RAM prefix.
+            next_audio_chunk(&track, &state, cached, target - 1)
+                .await?
+                .ok_or_else(ApiError::upstream_unavailable)?;
+        }
+    })
+    .await
+    .map_err(|_| ApiError::upstream_unavailable())??;
+    Ok(Json(WarmupResponse {
+        ok: true,
+        warmed_bytes,
+    }))
+}
+
 fn parse_byte_range(raw: &str, total: u64) -> Result<(u64, u64), ()> {
     if total == 0 {
         return Err(());
@@ -6751,6 +7061,7 @@ async fn serve_bridge() -> Result<(), String> {
         has_cookie: AtomicBool::new(has_cookie),
         has_oauth: AtomicBool::new(has_oauth),
         auth_generation: AtomicU64::new(0),
+        home_generation: home_progress::GenerationToken::default(),
         auth: Mutex::new(if has_oauth || has_cookie {
             AuthRuntime::connected()
         } else {
@@ -6761,6 +7072,7 @@ async fn serve_bridge() -> Result<(), String> {
         cache_dir: cache_dir.clone(),
         bind_addr,
         audio_tracks: Mutex::new(HashMap::new()),
+        audio_warmup_slot: tokio::sync::Semaphore::new(1),
         #[cfg(test)]
         fixture_audio_resolver_attempts: None,
         page_cache: Mutex::new(HashMap::new()),
@@ -6769,6 +7081,7 @@ async fn serve_bridge() -> Result<(), String> {
             ARTIST_TRACKS_CACHE_CAP,
         ),
         public_lyrics: PublicResponses::new(LYRICS_CACHE_TTL, LYRICS_CACHE_CAP),
+        public_disk: persistent_cache::PublicDisk::new(&cache_dir),
         search_cache: Mutex::new(HashMap::new()),
         home_cache: Mutex::new(None),
         home_progress_enabled: std::env::var("YTM_HOME_PROGRESS").ok().as_deref() == Some("1"),
@@ -6794,6 +7107,7 @@ async fn serve_bridge() -> Result<(), String> {
         .route("/v1/search", get(search))
         .route("/v1/artwork/{id}", get(serve_artwork))
         .route("/v1/streams/resolve", post(resolve_stream))
+        .route("/v1/streams/warmup", post(warmup_stream))
         .route("/v1/audio/{remote_id}", get(serve_audio))
         .route("/v1/media/{filename}", get(serve_media))
         .route("/v1/albums/{id}", get(get_album))
@@ -7489,12 +7803,14 @@ mod tests {
             has_cookie: AtomicBool::new(false),
             has_oauth: AtomicBool::new(false),
             auth_generation: AtomicU64::new(0),
+            home_generation: home_progress::GenerationToken::default(),
             auth: Mutex::new(AuthRuntime::idle()),
             yt_dlp_bin: None,
             http,
             cache_dir,
             bind_addr: "127.0.0.1:47910".parse().unwrap(),
             audio_tracks: Mutex::new(HashMap::new()),
+            audio_warmup_slot: tokio::sync::Semaphore::new(1),
             fixture_audio_resolver_attempts: None,
             page_cache: Mutex::new(HashMap::new()),
             public_artist_tracks: PublicResponses::new(
@@ -7502,6 +7818,7 @@ mod tests {
                 ARTIST_TRACKS_CACHE_CAP,
             ),
             public_lyrics: PublicResponses::new(LYRICS_CACHE_TTL, LYRICS_CACHE_CAP),
+            public_disk: persistent_cache::PublicDisk::disabled(),
             search_cache: Mutex::new(HashMap::new()),
             home_cache: Mutex::new(None),
             home_progress_enabled: false,
@@ -7799,6 +8116,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persistent_guest_guard_is_revoked_on_session_or_epoch_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-public-guard-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let state = test_app_state(reqwest::Client::new(), dir.clone());
+        let epoch = state.auth_generation.load(Ordering::Acquire);
+        let guard = disk_guest_guard(&state, epoch);
+        assert!(guard());
+        state.auth_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(!guard());
+        let current = disk_guest_guard(&state, state.auth_generation.load(Ordering::Acquire));
+        assert!(current());
+        state.auth.lock().unwrap().state = "pending".into();
+        assert!(!current());
+        state.auth.lock().unwrap().state = "idle".into();
+        state.has_cookie.store(true, Ordering::Release);
+        assert!(!current());
+        drop(state);
+        assert!(!current());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn account_generation_rejects_stale_home_and_cursor_publication() {
         let dir =
             std::env::temp_dir().join(format!("ytm-bridge-page-epoch-{}", std::process::id()));
@@ -7855,6 +8201,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logout_gate_blocks_guest_generation_until_cleanup_and_cancellation_is_failed_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-logout-epoch-{}-{}",
+            std::process::id(),
+            PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut state = test_app_state(reqwest::Client::new(), dir.clone());
+        Arc::get_mut(&mut state).unwrap().home_progress_enabled = true;
+        let initial = state.auth_generation.load(Ordering::Acquire);
+        let original_token = home_progress::generation_token(&state, initial).unwrap();
+        assert!(disk_guest_current(&state, initial));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer test-token"),
+        );
+        headers.insert(
+            home_progress::PROTOCOL_HEADER,
+            header::HeaderValue::from_static("2"),
+        );
+
+        let cancelled = LogoutTransition::begin(&state).unwrap();
+        let transition_epoch = state.auth_generation.load(Ordering::Acquire);
+        assert!(transition_epoch > initial);
+        assert_eq!(state.auth_status().state, "loggingOut");
+        assert!(!disk_guest_current(&state, transition_epoch));
+        assert!(home_progress::generation_token(&state, transition_epoch).is_none());
+        let (_, Json(during)) = health(State(state.clone()), headers.clone()).await;
+        assert!(during.get("homeGeneration").is_none());
+        assert!(LogoutTransition::begin(&state).err().is_some());
+        assert_eq!(
+            auth_start_device(State(state.clone()), headers.clone())
+                .await
+                .err()
+                .unwrap()
+                .code,
+            api_error::ApiErrorCode::AuthUnavailable
+        );
+        drop(cancelled);
+        let failed_epoch = state.auth_generation.load(Ordering::Acquire);
+        assert!(failed_epoch > transition_epoch);
+        assert_eq!(state.auth_status().state, "failed");
+        assert!(!disk_guest_current(&state, failed_epoch));
+        assert!(home_progress::generation_token(&state, failed_epoch).is_none());
+
+        // Retry cleanup explicitly; only a confirmed close becomes a stable new guest.
+        let mut retry = LogoutTransition::begin(&state).unwrap();
+        assert!(home_progress::generation_token(
+            &state,
+            state.auth_generation.load(Ordering::Acquire)
+        )
+        .is_none());
+        retry.settle(true);
+        drop(retry);
+        let stable = state.auth_generation.load(Ordering::Acquire);
+        assert_eq!(state.auth_status().state, "idle");
+        assert!(disk_guest_current(&state, stable));
+        let token = home_progress::generation_token(&state, stable).unwrap();
+        assert_ne!(token, original_token);
+        let (_, Json(health)) = health(State(state.clone()), headers).await;
+        assert_eq!(health["homeGeneration"], token);
+        assert!(logout_error(Err(rustypipe::error::Error::Auth(
+            rustypipe::error::AuthError::NoLogin
+        )))
+        .is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn health_extension_is_management_only_for_enabled_stable_guest() {
         let dir = std::env::temp_dir().join(format!(
             "ytm-health-capability-{}-{}",
@@ -7878,38 +8294,80 @@ mod tests {
         let manager = request_headers(Some("test-token"));
         assert!(health(State(state.clone()), manager.clone())
             .await
-            .0
+            .1
+             .0
             .get("extensions")
             .is_none());
         Arc::get_mut(&mut state).unwrap().home_progress_enabled = true;
         for token in [None, Some("matching-only"), Some("invalid")] {
-            let mut response = health(State(state.clone()), request_headers(token)).await.0;
+            let mut response = health(State(state.clone()), request_headers(token))
+                .await
+                .1
+                 .0;
             assert_eq!(response["version"], VERSION);
             response.as_object_mut().unwrap().remove("version");
             assert_eq!(response, contract["health"]["public"]);
         }
-        let guest = health(State(state.clone()), manager.clone()).await.0;
+        let guest = health(State(state.clone()), manager.clone()).await.1 .0;
         assert_eq!(
             guest["extensions"],
             contract["health"]["managementGuestExtensions"]
         );
         assert_eq!(guest["authenticated"], false);
         assert_eq!(guest["ytDlp"], false);
+        assert!(guest.get("homeGeneration").is_none());
+        let mut v2 = manager.clone();
+        v2.insert(
+            home_progress::PROTOCOL_HEADER,
+            header::HeaderValue::from_static("2"),
+        );
+        let (headers, Json(versioned)) = health(State(state.clone()), v2.clone()).await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            versioned["extensions"],
+            contract["homeGenerationV2"]["managementGuestExtensions"]
+        );
+        let generation = versioned["homeGeneration"].as_str().unwrap();
+        assert_eq!(generation.len(), 64);
+        assert!(!generation.contains("test-token"));
+        let (_, Json(same)) = health(State(state.clone()), v2.clone()).await;
+        assert_eq!(same["homeGeneration"], versioned["homeGeneration"]);
+        for token in [None, Some("matching-only"), Some("invalid")] {
+            let mut headers = request_headers(token);
+            headers.insert(
+                home_progress::PROTOCOL_HEADER,
+                header::HeaderValue::from_static("2"),
+            );
+            let (_, Json(body)) = health(State(state.clone()), headers).await;
+            assert!(body.get("extensions").is_none());
+            assert!(body.get("homeGeneration").is_none());
+        }
+        let mut malformed = v2.clone();
+        malformed.append(
+            home_progress::PROTOCOL_HEADER,
+            header::HeaderValue::from_static("2"),
+        );
+        let (_, Json(body)) = health(State(state.clone()), malformed).await;
+        assert!(body.get("extensions").is_none());
+        assert!(body.get("homeGeneration").is_none());
 
         state.auth.lock().unwrap().state = "pending".into();
         assert!(health(State(state.clone()), manager.clone())
             .await
-            .0
+            .1
+             .0
             .get("extensions")
             .is_none());
+        let (_, Json(pending)) = health(State(state.clone()), v2).await;
+        assert!(pending.get("homeGeneration").is_none());
         state.auth.lock().unwrap().state = "idle".into();
         state.has_oauth.store(true, Ordering::Release);
-        let oauth = health(State(state.clone()), manager.clone()).await.0;
+        let oauth = health(State(state.clone()), manager.clone()).await.1 .0;
         assert_eq!(oauth["authMethod"], "oauth");
         assert!(oauth.get("extensions").is_none());
         state.has_oauth.store(false, Ordering::Release);
         state.has_cookie.store(true, Ordering::Release);
-        let cookie = health(State(state.clone()), manager).await.0;
+        let cookie = health(State(state.clone()), manager).await.1 .0;
         assert_eq!(cookie["authMethod"], "cookies");
         assert!(cookie.get("extensions").is_none());
         drop(state);
@@ -10066,6 +10524,426 @@ mod tests {
         let _ = server.await;
         let _ = upstream_server.await;
         drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn start_warmup_fixture(state: Arc<AppState>) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route("/v1/streams/warmup", post(warmup_stream))
+            .route("/v1/audio/{remote_id}", get(serve_audio))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                restrict_consumer,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, server)
+    }
+
+    #[tokio::test]
+    async fn warmup_is_explicit_scoped_and_reuses_validated_prefix_on_playback() {
+        let total = AUDIO_CHUNK_BYTES as usize + 8;
+        let data = Arc::new(
+            (0..total)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let (url, hits) = spawn_range_server(data.clone(), None).await;
+        let dir = range_stress_dir("warm-hit");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut state = test_app_state(client.clone(), dir.clone());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .fixture_audio_resolver_attempts = Some(AtomicU64::new(0));
+        *state.consumer_token.lock().unwrap() = Some("matching-only".into());
+        drop(seed_named_range_stress_track(&state, "warm-target", url.clone(), total as u64).await);
+        let (base, server) = start_warmup_fixture(state.clone()).await;
+        let endpoint = format!("{base}/v1/streams/warmup");
+        let restricted = client
+            .post(&endpoint)
+            .bearer_auth("matching-only")
+            .json(&json!({"remoteId":"warm-target"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restricted.status(), StatusCode::FORBIDDEN);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        for _ in 0..2 {
+            let response = client
+                .post(&endpoint)
+                .bearer_auth("test-token")
+                .json(&json!({"remoteId":"warm-target","quality":"high"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"ok":true,"warmedBytes": AUDIO_CHUNK_BYTES})
+            );
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+        }
+        let first = client
+            .get(format!("{base}/v1/audio/warm-target"))
+            .bearer_auth("test-token")
+            .header(header::RANGE, "bytes=0-1023")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&first.bytes().await.unwrap()[..], &data[..1024]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Existing complete disk media does not require any remote warmup.
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(dir.join("media").join("local.low.m4a"), [1u8, 2, 3]).unwrap();
+        let local = client
+            .post(&endpoint)
+            .bearer_auth("test-token")
+            .json(&json!({"remoteId":"local","quality":"low"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local.status(), StatusCode::OK);
+        assert_eq!(
+            local.json::<Value>().await.unwrap(),
+            json!({"ok":true,"warmedBytes":0})
+        );
+        assert!(!state.audio_tracks.lock().unwrap().contains_key("local"));
+        // A zero-size announced stream is an error rather than a zero-byte
+        // success (and no media request can be generated for its invalid range).
+        drop(seed_named_range_stress_track(&state, "zero-stream", url, 0).await);
+        let zero = client
+            .post(&endpoint)
+            .bearer_auth("test-token")
+            .json(&json!({"remoteId":"zero-stream"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zero.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            zero.json::<Value>().await.unwrap()["code"],
+            "upstreamUnavailable"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(state.audio_warmup_slot.available_permits(), 1);
+        assert_eq!(
+            state
+                .fixture_audio_resolver_attempts
+                .as_ref()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+        server.abort();
+        let _ = server.await;
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn warmup_reserves_a_foreground_slot_and_never_evicts_live_tracks() {
+        let dir = range_stress_dir("warm-saturation");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut state = test_app_state(client.clone(), dir.clone());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .fixture_audio_resolver_attempts = Some(AtomicU64::new(0));
+        let live: Vec<_> = (0..AUDIO_TRACK_CACHE_CAP - 1)
+            .map(|id| audio_track_for(&state, &format!("foreground-{id}")).unwrap())
+            .collect();
+        let (base, server) = start_warmup_fixture(state.clone()).await;
+        for id in ["foreground-0", "warm-new"] {
+            let denied = client
+                .post(format!("{base}/v1/streams/warmup"))
+                .bearer_auth("test-token")
+                .json(&json!({"remoteId":id}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(denied.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(
+                denied.json::<Value>().await.unwrap()["code"],
+                "upstreamUnavailable"
+            );
+        }
+        assert!(!state.audio_tracks.lock().unwrap().contains_key("warm-new"));
+        let foreground = audio_track_for(&state, "eighth-foreground").unwrap();
+        assert_eq!(
+            state.audio_tracks.lock().unwrap().len(),
+            AUDIO_TRACK_CACHE_CAP
+        );
+        let denied = client
+            .post(format!("{base}/v1/streams/warmup"))
+            .bearer_auth("test-token")
+            .json(&json!({"remoteId":"ninth-warm"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+        {
+            let map = state.audio_tracks.lock().unwrap();
+            for (id, track) in live.iter().enumerate() {
+                assert!(Arc::ptr_eq(&map[&format!("foreground-{id}")].track, track));
+            }
+            assert!(Arc::ptr_eq(&map["eighth-foreground"].track, &foreground));
+            assert!(!map.contains_key("ninth-warm"));
+        }
+        assert_eq!(state.audio_warmup_slot.available_permits(), 1);
+        assert_eq!(
+            state
+                .fixture_audio_resolver_attempts
+                .as_ref()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+        server.abort();
+        let _ = server.await;
+        drop((live, foreground, state));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn warmup_http_cancel_releases_slot_and_does_not_cache_partial_bytes() {
+        #[derive(Default)]
+        struct Gate {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            dropped: tokio::sync::Notify,
+        }
+        struct NotifyOnDrop(Arc<Gate>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.dropped.notify_one();
+            }
+        }
+        let total = 256u64;
+        let gate = Arc::new(Gate::default());
+        let app = Router::new().route(
+            "/audio",
+            get({
+                let gate = gate.clone();
+                move || {
+                    let gate = gate.clone();
+                    async move {
+                        let partial = stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![
+                                37u8;
+                                total
+                                    as usize
+                                    / 2
+                            ]))]);
+                        let tail = stream::once(async move {
+                            let _notify = NotifyOnDrop(gate.clone());
+                            gate.started.notify_one();
+                            gate.release.notified().await;
+                            Ok::<_, std::io::Error>(Bytes::from(vec![37u8; total as usize / 2]))
+                        });
+                        let body = Body::from_stream(partial.chain(tail));
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes 0-{}/{total}", total - 1),
+                            )
+                            .header(header::CONTENT_TYPE, "audio/mp4")
+                            .body(body)
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let upstream_server =
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = range_stress_dir("warm-cancel");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut state = test_app_state(client.clone(), dir.clone());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .fixture_audio_resolver_attempts = Some(AtomicU64::new(0));
+        drop(seed_named_range_stress_track(&state, "warm-cancel", url, total).await);
+        let (base, server) = start_warmup_fixture(state.clone()).await;
+        let addr = base.strip_prefix("http://").unwrap();
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let json = r#"{"remoteId":"warm-cancel"}"#;
+        let request = format!(
+            "POST /v1/streams/warmup HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+            json.len()
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut socket, request.as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), gate.started.notified())
+            .await
+            .unwrap();
+        let concurrent = client
+            .post(format!("{base}/v1/streams/warmup"))
+            .bearer_auth("test-token")
+            .json(&json!({"remoteId":"another-target"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(concurrent.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(concurrent.headers()[header::RETRY_AFTER], "1");
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(3), gate.dropped.notified())
+            .await
+            .unwrap();
+        let permit =
+            tokio::time::timeout(Duration::from_secs(3), state.audio_warmup_slot.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        // No incomplete prefix or held range/prefix locks remain.
+        {
+            let map = state.audio_tracks.lock().unwrap();
+            let track = &map["warm-cancel"].track;
+            assert_eq!(Arc::strong_count(track), 1);
+            assert!(track.cache.try_lock().unwrap().bytes.is_empty());
+            assert_eq!(
+                track.range_slots.available_permits(),
+                AUDIO_RANGE_CONCURRENCY
+            );
+            assert!(track.prefix_fill.try_lock().is_ok());
+            assert!(!map.contains_key("another-target"));
+        }
+        drop(permit);
+        gate.release.notify_one();
+        let retried = client
+            .post(format!("{base}/v1/streams/warmup"))
+            .bearer_auth("test-token")
+            .json(&json!({"remoteId":"warm-cancel"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retried.status(), StatusCode::OK);
+        assert_eq!(retried.json::<Value>().await.unwrap()["warmedBytes"], total);
+        tokio::time::timeout(Duration::from_secs(3), gate.dropped.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .fixture_audio_resolver_attempts
+                .as_ref()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+        server.abort();
+        upstream_server.abort();
+        let _ = server.await;
+        let _ = upstream_server.await;
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn warmup_preserves_stale_and_rate_limited_errors_without_polling() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let app = Router::new().route(
+            "/audio",
+            get({
+                let hits = hits.clone();
+                move || {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header(header::RETRY_AFTER, "30")
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let upstream_server =
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (stale_url, stale_hits) = spawn_range_server(Arc::new(vec![0u8; 256]), Some(0)).await;
+        let dir = range_stress_dir("warm-typed-errors");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut state = test_app_state(client.clone(), dir.clone());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .fixture_audio_resolver_attempts = Some(AtomicU64::new(0));
+        drop(seed_named_range_stress_track(&state, "rate-limited", url, 256).await);
+        drop(seed_named_range_stress_track(&state, "stale-stream", stale_url, 256).await);
+        let (base, server) = start_warmup_fixture(state.clone()).await;
+        let endpoint = format!("{base}/v1/streams/warmup");
+        for _ in 0..2 {
+            let rate = client
+                .post(&endpoint)
+                .bearer_auth("test-token")
+                .json(&json!({"remoteId":"rate-limited"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rate.status(), StatusCode::TOO_MANY_REQUESTS);
+            let json: Value = rate.json().await.unwrap();
+            assert_eq!(json["code"], "rateLimited");
+            assert!((1..=30_001).contains(&json["retryAfterMs"].as_u64().unwrap()));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .fixture_audio_resolver_attempts
+                .as_ref()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            0
+        );
+        let stale = client
+            .post(&endpoint)
+            .bearer_auth("test-token")
+            .json(&json!({"remoteId":"stale-stream"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::GONE);
+        assert_eq!(stale.json::<Value>().await.unwrap()["code"], "staleStream");
+        assert_eq!(stale_hits.load(Ordering::Relaxed), 1);
+        // The stale URL legitimately triggers one renewal attempt, blocked by
+        // this fixture's guard before any real provider call.
+        assert_eq!(
+            state
+                .fixture_audio_resolver_attempts
+                .as_ref()
+                .unwrap()
+                .load(Ordering::SeqCst),
+            1
+        );
+        let track = audio_track_for(&state, "stale-stream").unwrap();
+        assert!(!track.primary.read().await.as_ref().unwrap().is_valid());
+        assert!(track.cache.lock().await.bytes.is_empty());
+        assert_eq!(state.audio_warmup_slot.available_permits(), 1);
+        server.abort();
+        upstream_server.abort();
+        let _ = server.await;
+        let _ = upstream_server.await;
+        drop((track, state));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

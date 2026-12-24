@@ -83,7 +83,7 @@ mod tests {
     use super::*;
 
     // Keep this table synchronized with the Router in main.rs. These are all
-    // 21 registered routes, including parameterized route templates.
+    // 22 registered routes, including parameterized route templates.
     const ROUTES: &[(Method, &str)] = &[
         (Method::GET, "/v1/health"),
         (Method::GET, "/v1/auth/status"),
@@ -94,6 +94,7 @@ mod tests {
         (Method::GET, "/v1/search"),
         (Method::GET, "/v1/artwork/{id}"),
         (Method::POST, "/v1/streams/resolve"),
+        (Method::POST, "/v1/streams/warmup"),
         (Method::GET, "/v1/audio/synthetic_video"),
         (Method::GET, "/v1/media/{filename}"),
         (Method::GET, "/v1/albums/{id}"),
@@ -145,6 +146,7 @@ mod tests {
             (Method::GET, "/v1/search/anything"),
             (Method::GET, "/v1/streams/resolve"),
             (Method::POST, "/v1/streams/resolve/"),
+            (Method::POST, "/v1/streams/warmup"),
             (Method::GET, "/v1/auth/status"),
             (Method::POST, "/v1/auth/device"),
             (Method::POST, "/v1/auth/logout"),

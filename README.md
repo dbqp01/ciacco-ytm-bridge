@@ -44,6 +44,17 @@ simultáneos pasó de 0,868 a 1,114 ms. No son mediciones del proveedor real.
 Consulta [el informe A/B y sus límites](docs/verification-ola2.md), los
 [datos sintéticos](docs/verification-ola2-data.json) y el
 [banco reproducible](bench/README.md).
+### Ola 4: precarga, caché y contrato
+
+- `POST /v1/streams/warmup` permite a gestión solicitar una precarga explícita,
+  cancelable y acotada; reserva capacidad para el transporte. Ver el
+  [contrato de streaming](docs/streaming-providers.md).
+- [Caché pública persistente](docs/public-cache.md): datos públicos exactos,
+  TTL y cuotas fijas; nunca persiste cookies ni URLs de audio firmadas.
+- [Build Android ARM64 con NDK 30](docs/android-build.md): enlace real,
+  arquitectura, dependencias y límites de despliegue seguro.
+- [Integración con Ciacco](docs/ciacco-integration.md): Home v2 y API nativa
+  de previsualización de importación de playlists.
 ## Uso rápido
 
 La release publica tres archivos: `ciacco-ytm-bridge.exe`, `yt-dlp.exe` y un ZIP de manifiesto (en 0.5.6, `ytm-bridge-0.5.6.zip`). El ZIP solo contiene el manifiesto y se puede instalar desde Plugins → Avanzado en un Ciacco compatible; el ejecutable y `yt-dlp.exe` los descarga y verifica Ciacco como servicio gestionado. Para probar a mano, descarga los ejecutables en una misma carpeta (por ejemplo `dist\`):
@@ -115,12 +126,12 @@ En el escritorio, `Fuentes → Instaladas` muestra el estado real (`Conectada`, 
 
 Todos requieren `Authorization: Bearer <token>` salvo el probe mínimo `/v1/health` y las portadas servidas en loopback.
 
-- `GET /v1/health` - el Bearer de gestión añade `authenticated`, `authMethod`, `ytDlp` y, solo si se habilita Home progresivo en invitado estable, `extensions: {"homeProgress":1}`. El probe público/restringido no expone estos detalles.
+- `GET /v1/health` - el Bearer de gestión añade `authenticated`, `authMethod`, `ytDlp` y, solo si se habilita Home progresivo en invitado estable, `extensions: {"homeProgress":1}`. Si el gestor opta por `X-Ciacco-Home-Protocol: 2`, recibe `extensions: {"homeProgress":2}` y `homeGeneration` (identificador opaco de 64 hexadecimales minúsculos, efímero por proceso/generación). Health lleva `Cache-Control: no-store`; el probe público/restringido no expone estos detalles ni el identificador.
 - `GET /v1/auth/status`, `POST /v1/auth/device` y `POST /v1/auth/logout` — sesión OAuth device y logout; `auth/status` expone `authenticated` y `libraryImportAvailable`
 - `GET /v1/home` — estantes nativos de YouTube Music (`FEmusic_home`) con respaldo de radio/descubrimiento; cada estante declara `library: true|false` para separar biblioteca guardada de descubrimiento
-- **Extensión optativa v1:** `GET /v1/home/progress` solo con `YTM_HOME_PROGRESS=1`, sesión invitada estable y Bearer de gestión. Negociar `extensions.homeProgress=1` en health antes de llamar; ausente/desconocida, usar `GET /v1/home`. La extensión está desactivada por defecto. Un único GET devuelve `application/x-ndjson`, con una línea opcional `{"phase":"preview","feed":{"shelves":[...]}}` y una línea final `{"phase":"complete","feed":{"shelves":[...]}}`. Caché o fallback pueden devolver solo la línea final.
+- **Extensión optativa v1/v2:** `GET /v1/home/progress` solo con `YTM_HOME_PROGRESS=1`, sesión invitada estable y Bearer de gestión. Negociar la versión en health antes de llamar; ausente/desconocida, usar `GET /v1/home`. La extensión está desactivada por defecto. En v2 se envía `X-Ciacco-Home-Generation` con el identificador exacto de health tanto a progress como al fallback condicional `GET /v1/home`; ambos deben devolver el mismo header. Un identificador inválido, obsoleto o de otro proceso se rechaza con 409 antes de consultar el catálogo. El identificador no es un Bearer y no se persiste ni registra. Un único GET devuelve `application/x-ndjson`, con una línea opcional `{"phase":"preview","feed":{"shelves":[...]}}` y una línea final `{"phase":"complete","feed":{"shelves":[...]}}`. Caché o fallback pueden devolver solo la línea final.
   El orden, IDs y ocurrencias quedan fijos; al terminar solo pueden cambiar título, artistas, álbum, duración y portada de las pistas enriquecidas. Cada línea acaba en LF, con límite de 1 MiB, 32 estantes y 256 filas. No se recortan filas. La caché usa solo el resultado completo, no vacío y sin fallos de fuente de la misma generación de invitado.
-  Sin Bearer responde 401; credencial secundaria, 403; desactivado, 404; con cuenta conectada, inicio de sesión pendiente o cambio de sesión antes de la respuesta, 409. Un snapshot inicial que no cabe da 422. Ciacco admite NDJSON pero publica únicamente `complete`, sin exponer el preview a la UI. Tras una extensión no anunciada o un estado 404/405/501 sin stream, usa el GET antiguo una sola vez. Ante truncación u otra respuesta fallida, repite el health de gestión (hasta 1 s) y solo recurre al GET antiguo si sigue anunciado Home progresivo invitado v1. No hace fallback ante 401/403/409/429, `authUnavailable`, saturación tipada 503 con espera o cancelación. Clientes sin negociación y con cuenta siguen usando `GET /v1/home`.
+  Sin Bearer responde 401; credencial secundaria, 403; desactivado sin condición, 404; con cuenta conectada, inicio de sesión pendiente, identificador inválido u obsoleto o cambio de sesión antes de la respuesta, 409. Un snapshot inicial que no cabe da 422. Ciacco publica únicamente `complete`, sin exponer el preview a la UI. Tras extensión no anunciada, usa el GET antiguo; tras 404/405/501 sin stream usa un único fallback (condicional en v2). Ante truncación u otro fallo elegible, reconsulta health de gestión (hasta 1 s) y solo recurre al fallback si la versión y, en v2, la generación coinciden. En v2 comprueba el eco y vuelve a consultar health antes de devolver el resultado final. No hace fallback ante 401/403/409/429, `authUnavailable`, saturación tipada 503 con espera o cancelación. V1 conserva la compatibilidad anterior; no tiene la misma garantía de generación. Clientes sin negociación y con cuenta siguen usando `GET /v1/home`.
 - `GET /v1/search?q=&kind=track|video|album|playlist|artist|main&page=0` (con `next_page`)
 - `POST /v1/streams/resolve` — cuerpo `{ "remoteId": "...", "quality": null | "low" }` → `{ url: "http://127.0.0.1:47910/v1/audio/...", headers, mime, bitrate, loudnessDb?, durationMs?, expiresAt: null }` (proxy local estable; Opus 251 ~160 kbps WebM es la ruta preferida y AAC 140 ~130 kbps el respaldo; `loudnessDb` solo se aplica al reproducir en Ciacco y no altera las descargas)
 - `GET /v1/audio/{remoteId}` — proxy de audio con `Range`/`206`, `Content-Range`, `Content-Length` y `416` fuera de rango; requiere Bearer

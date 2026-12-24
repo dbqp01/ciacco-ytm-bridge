@@ -10,6 +10,35 @@
     },
     "managementGuestExtensions": { "homeProgress": 1 }
   },
+  "homeGenerationV2": {
+    "protocolHeader": "x-ciacco-home-protocol",
+    "protocolRequest": "2",
+    "generationHeader": "x-ciacco-home-generation",
+    "managementGuestExtensions": { "homeProgress": 2 },
+    "syntheticTokens": {
+      "first": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "next": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "managementGuestHealth": {
+      "status": "ok",
+      "authenticated": false,
+      "extensions": { "homeProgress": 2 },
+      "homeGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "sameGuestNewEpochHealth": {
+      "status": "ok",
+      "authenticated": false,
+      "extensions": { "homeProgress": 2 },
+      "homeGeneration": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "invalidHealth": [
+      { "status": "ok", "authenticated": false, "extensions": { "homeProgress": 2 } },
+      { "status": "ok", "authenticated": false, "extensions": { "homeProgress": 2 }, "homeGeneration": "short" },
+      { "status": "ok", "authenticated": false, "extensions": { "homeProgress": "2" } },
+      { "status": "ok", "authenticated": false, "extensions": { "homeProgress": 1 }, "homeGeneration": "short" },
+      { "status": "ok", "authenticated": true, "extensions": { "homeProgress": 2 }, "homeGeneration": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    ]
+  },
   "errorResponses": [
     {
       "name": "local-auth-required",
