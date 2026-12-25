@@ -108,6 +108,8 @@ const TRACK_DETAILS_NEGATIVE_TTL: Duration = Duration::from_secs(30);
 const TRACK_DETAILS_CONCURRENCY: usize = 6;
 const SEARCH_BACKGROUND_CAP: usize = 4;
 const SEARCH_ENRICH_BUDGET: Duration = Duration::from_millis(180);
+// Optional per-track metadata must never postpone the entire detail response.
+const DETAIL_ENRICH_BUDGET: Duration = Duration::from_millis(180);
 const LIBRARY_SHELF_LIMIT: usize = 100;
 const LIBRARY_SHELF_BUDGET: Duration = Duration::from_millis(1200);
 const HOME_RADIO_LIMIT: usize = 24;
@@ -1675,6 +1677,135 @@ async fn enrich_track_items_budgeted(
         Ok(Ok(rows)) => rows,
         Ok(Err(_)) => fallback_rows,
         Err(_) => fallback_rows, // The bounded task completes the cached response.
+    }
+}
+
+// Poll optional enrichment under one deadline, retaining only completed updates.
+// Dropping the stream cancels pending detail lookups (including semaphore waits).
+async fn detail_updates_before<T, S, D>(results: S, deadline: D) -> Vec<T>
+where
+    S: futures_util::Stream<Item = T>,
+    D: Future<Output = ()>,
+{
+    let mut results = std::pin::pin!(results);
+    let mut deadline = std::pin::pin!(deadline);
+    let mut updates = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut deadline => break,
+            result = results.next() => match result {
+                Some(update) => updates.push(update),
+                None => break,
+            },
+        }
+    }
+    updates
+}
+
+fn detail_item_needs_details(item: &TrackItem, fallback_album: &str) -> bool {
+    item.duration.unwrap_or(0) == 0
+        || item.artists.is_empty()
+        || item.cover.is_empty()
+        || (fallback_album.trim().is_empty()
+            && item
+                .album
+                .as_ref()
+                .is_none_or(|album| album.name.trim().is_empty()))
+}
+
+// Detail pages have authoritative occurrence metadata (notably album context).
+// Fill missing presentation fields without replacing nonempty list metadata.
+fn supplement_detail_item(
+    mut item: TrackItem,
+    details: TrackItem,
+    fallback_album: &str,
+) -> TrackItem {
+    if item.id != details.id {
+        return item;
+    }
+    if item.name.trim().is_empty() {
+        item.name = details.name;
+    }
+    if item.duration.unwrap_or(0) == 0 {
+        item.duration = details.duration;
+    }
+    if item.cover.is_empty() {
+        item.cover = details.cover;
+    }
+    if item.artists.is_empty() {
+        item.artists = details.artists;
+    }
+    if fallback_album.trim().is_empty()
+        && item
+            .album
+            .as_ref()
+            .is_none_or(|album| album.name.trim().is_empty())
+    {
+        item.album = details.album;
+    }
+    item
+}
+
+struct DetailEnrichment {
+    tracks: Vec<PluginTrack>,
+    // All optional enrichments either used cached outcomes or completed before
+    // the deadline. A partial result is fine for rendering, not for long caching.
+    completed: bool,
+}
+
+// Unlike search, detail/playlist routes preserve the provider's exact sequence
+// and repeated occurrences. Existing public cache entries are usable immediately;
+// no background work with account-specific lists survives the HTTP request.
+async fn enrich_detail_items_budgeted(
+    state: &AppState,
+    items: Vec<TrackItem>,
+    fallback_album: &str,
+) -> DetailEnrichment {
+    let mut pending = Vec::new();
+    let mut rows = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
+        let item = if detail_item_needs_details(&item, fallback_album) {
+            match track_details_cache_get(state, &item.id) {
+                Some(Some(details)) => supplement_detail_item(item, details, fallback_album),
+                Some(None) => item,
+                None => {
+                    // Own inputs so the async stream doesn't borrow the rows it
+                    // will update after completed requests have been collected.
+                    pending.push((index, item.clone()));
+                    item
+                }
+            }
+        } else {
+            item
+        };
+        rows.push(item);
+    }
+
+    let mut completed = pending.is_empty();
+    if !pending.is_empty() {
+        if let Ok(_admission) = state.search_background_slots.try_acquire() {
+            let expected = pending.len();
+            let results = stream::iter(pending.into_iter().map(|(index, item)| async move {
+                fetch_track_details_cached(state, &item.id)
+                    .await
+                    .map(|details| (index, supplement_detail_item(item, details, fallback_album)))
+            }))
+            .buffer_unordered(TRACK_DETAILS_CONCURRENCY);
+            let updates =
+                detail_updates_before(results, tokio::time::sleep(DETAIL_ENRICH_BUDGET)).await;
+            completed = updates.len() == expected;
+            for (index, track) in updates.into_iter().flatten() {
+                rows[index] = track;
+            }
+        }
+    }
+    DetailEnrichment {
+        tracks: rows
+            .iter()
+            .map(|row| map_track(state, row, fallback_album))
+            .collect(),
+        completed,
     }
 }
 
@@ -3621,7 +3752,8 @@ async fn get_album(
     check_auth(&state, &headers)?;
     let generation = state.auth_generation.load(Ordering::Acquire);
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid album id"))?;
-    let (album, used_auth) = music_album_with_session(&state, id).await?;
+    let (album, used_auth) =
+        timed_result("album_catalog", music_album_with_session(&state, id)).await?;
     let generation = used_auth.then_some(generation);
     check_page_epoch(&state, generation)?;
 
@@ -3632,14 +3764,25 @@ async fn get_album(
         year: album.year.map(u32::from),
         artwork_url: artwork_proxy_url(&state, best_thumb(&album.cover)),
     };
-    let tracks = enrich_track_items(&state, album.tracks.clone(), &album.name).await;
+    let mut album_tracks = album.tracks;
+    // The album cover is authoritative fallback art for rows on this album page.
+    for track in &mut album_tracks {
+        if track.cover.is_empty() {
+            track.cover.clone_from(&album.cover);
+        }
+    }
+    let tracks = timed_value(
+        "album_enrich",
+        enrich_detail_items_budgeted(&state, album_tracks, &album.name),
+    )
+    .await;
 
     account_checked_json(
         &state,
         generation,
         PluginAlbumDetail {
             album: album_meta,
-            tracks,
+            tracks: tracks.tracks,
         },
     )
 }
@@ -3652,6 +3795,7 @@ async fn get_playlist(
     check_auth(&state, &headers)?;
     let generation = state.auth_generation.load(Ordering::Acquire);
     let id = sanitize_remote_id(&id).ok_or_else(|| ApiError::bad_request("Invalid playlist id"))?;
+    let catalog_timing = TimingSpan::new("playlist_catalog");
     let (playlist, used_auth) = music_playlist_with_session(&state, id).await?;
     let generation = used_auth.then_some(generation);
     check_page_epoch(&state, generation)?;
@@ -3714,14 +3858,19 @@ async fn get_playlist(
     }
 
     check_page_epoch(&state, generation)?;
-    let mapped = enrich_track_items(&state, tracks, "").await;
+    catalog_timing.finish(true);
+    let mapped = timed_value(
+        "playlist_enrich",
+        enrich_detail_items_budgeted(&state, tracks, ""),
+    )
+    .await;
 
     account_checked_json(
         &state,
         generation,
         PluginPlaylistDetail {
             playlist: playlist_meta,
-            tracks: mapped,
+            tracks: mapped.tracks,
             incomplete,
         },
     )
@@ -3753,7 +3902,8 @@ async fn get_artist(
             }
         }
     }
-    let (artist, used_auth) = music_artist_with_session(&state, id).await?;
+    let (artist, used_auth) =
+        timed_result("artist_catalog", music_artist_with_session(&state, id)).await?;
     let persist = guest_at_start && !used_auth && artist.id == id;
     let generation = used_auth.then_some(initial_generation);
     check_page_epoch(&state, generation)?;
@@ -3764,7 +3914,11 @@ async fn get_artist(
         artwork_url: artwork_proxy_url(&state, best_thumb(&artist.header_image)),
         subscriber_count: artist.subscriber_count,
     };
-    let tracks = enrich_track_items(&state, artist.tracks.clone(), "").await;
+    let tracks = timed_value(
+        "artist_enrich",
+        enrich_detail_items_budgeted(&state, artist.tracks, ""),
+    )
+    .await;
     let albums: Vec<PluginAlbum> = artist.albums.iter().map(|a| map_album(&state, a)).collect();
     let playlists: Vec<PluginPlaylist> = artist
         .playlists
@@ -3780,13 +3934,15 @@ async fn get_artist(
     let response = json!({
         "artist": artist_meta,
         "description": artist.description,
-        "tracks": tracks,
+        "tracks": tracks.tracks,
         "albums": albums,
         "playlists": playlists,
         "similarArtists": similar,
         "radioId": artist.radio_id,
     });
-    if persist && disk_guest_current(&state, initial_generation) {
+    // The 15-minute artist disk cache must not pin sparse rows merely because
+    // this request exhausted its optional enrichment deadline/admission budget.
+    if persist && tracks.completed && disk_guest_current(&state, initial_generation) {
         state.public_disk.put(
             persistent_cache::Kind::Artist,
             id,
@@ -4000,7 +4156,9 @@ async fn get_radio(
     };
 
     let tracks = pagination::dedup_exact_tracks(tracks);
-    let rows = pagination::merge_pages([enrich_track_items(&state, tracks, "").await]);
+    let rows = pagination::merge_pages([enrich_detail_items_budgeted(&state, tracks, "")
+        .await
+        .tracks]);
     Ok(Json(PluginTracksPage {
         tracks: rows,
         next_page,
@@ -4024,12 +4182,12 @@ async fn get_related(
         .await
         .map_err(guest_error)?;
     let (tracks, other_versions) = tokio::join!(
-        enrich_track_items(&state, related.tracks.clone(), ""),
-        enrich_track_items(&state, related.other_versions.clone(), ""),
+        enrich_detail_items_budgeted(&state, related.tracks, ""),
+        enrich_detail_items_budgeted(&state, related.other_versions, ""),
     );
     Ok(Json(json!({
-        "tracks": tracks,
-        "otherVersions": other_versions,
+        "tracks": tracks.tracks,
+        "otherVersions": other_versions.tracks,
         "albums": related.albums.iter().map(|a| map_album(&state, a)).collect::<Vec<_>>(),
         "artists": related.artists.iter().map(|a| map_artist_item(&state, a)).collect::<Vec<_>>(),
         "playlists": related.playlists.iter().map(|p| map_playlist(&state, p)).collect::<Vec<_>>(),
@@ -4680,6 +4838,10 @@ fn parse_youtube_visitor_data(html: &str) -> Option<String> {
 }
 
 async fn visionos_visitor_data(state: &AppState) -> Result<String, ApiError> {
+    timed_result("visitor", visionos_visitor_data_inner(state)).await
+}
+
+async fn visionos_visitor_data_inner(state: &AppState) -> Result<String, ApiError> {
     let mut cached = state.visitor.lock().await;
     if let Some(entry) = cached.as_ref() {
         if entry.at.elapsed() < VISIONOS_VISITOR_TTL && !entry.value.is_empty() {
@@ -6336,9 +6498,12 @@ async fn serve_audio(
     // Obtain exactly one bounded chunk before committing headers: a signed URL
     // failure or 429 can still be returned as a typed HTTP error. Subsequent
     // errors necessarily terminate the response body rather than fabricate bytes.
-    let (first_bytes, next_pos) = next_audio_chunk(&track, &state, start, end)
-        .await?
-        .ok_or_else(ApiError::upstream_unavailable)?;
+    let (first_bytes, next_pos) = timed_result("first_chunk", async {
+        next_audio_chunk(&track, &state, start, end)
+            .await?
+            .ok_or_else(ApiError::upstream_unavailable)
+    })
+    .await?;
     eprintln!(
         "audio[{}]: first audio chunk in {} ms (serving {}-{})",
         track.remote_id,
@@ -7060,6 +7225,91 @@ async fn main() {
     }
 }
 
+// Only static stage names and elapsed milliseconds are emitted to this numeric
+// channel. Android can capture these exact lines without relaying other stderr.
+struct TimingSpan {
+    stage: &'static str,
+    started: Instant,
+    reported: bool,
+}
+
+impl TimingSpan {
+    fn new(stage: &'static str) -> Self {
+        Self {
+            stage,
+            started: Instant::now(),
+            reported: false,
+        }
+    }
+
+    fn report(&self, ok: bool) {
+        eprintln!(
+            "CIACCO_TIMING stage={} ms={} outcome={}",
+            self.stage,
+            self.started.elapsed().as_millis(),
+            if ok { "ok" } else { "error" },
+        );
+    }
+
+    fn finish(mut self, ok: bool) {
+        self.reported = true;
+        self.report(ok);
+    }
+}
+
+impl Drop for TimingSpan {
+    fn drop(&mut self) {
+        if !self.reported {
+            self.report(false);
+        }
+    }
+}
+
+async fn timed_result<T, E>(
+    stage: &'static str,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let timing = TimingSpan::new(stage);
+    let result = future.await;
+    timing.finish(result.is_ok());
+    result
+}
+
+async fn timed_value<T>(stage: &'static str, future: impl Future<Output = T>) -> T {
+    let timing = TimingSpan::new(stage);
+    let result = future.await;
+    timing.finish(true);
+    result
+}
+
+fn route_timing_stage(matched: &str) -> Option<&'static str> {
+    match matched {
+        "/v1/search" => Some("search"),
+        "/v1/artists/{id}" => Some("artist"),
+        "/v1/artists/{id}/tracks" => Some("artist_tracks"),
+        "/v1/albums/{id}" => Some("album"),
+        "/v1/playlists/{id}" => Some("playlist"),
+        "/v1/streams/resolve" => Some("resolve"),
+        "/v1/streams/warmup" => Some("warmup"),
+        "/v1/related/{id}" => Some("related"),
+        "/v1/radio/{kind}/{id}" => Some("radio"),
+        _ => None,
+    }
+}
+
+async fn time_routes(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let timing = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .and_then(|path| route_timing_stage(path.as_str()))
+        .map(TimingSpan::new);
+    let response = next.run(request).await;
+    if let Some(timing) = timing {
+        timing.finish(response.status().is_success());
+    }
+    response
+}
+
 async fn serve_bridge() -> Result<(), String> {
     let requested_bind = requested_bind_address()?;
 
@@ -7170,6 +7420,7 @@ async fn serve_bridge() -> Result<(), String> {
         .route("/v1/user/playlists", get(user_playlists))
         .route("/v1/user/likes", get(user_likes))
         .route("/v1/user/subscriptions", get(user_subscriptions))
+        .route_layer(axum::middleware::from_fn(time_routes))
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -7232,6 +7483,147 @@ async fn shutdown_signal() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn detail_deadline_keeps_completed_updates_and_cancels_pending_work() {
+        struct DropSignal(Arc<AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // Trigger the deadline from the next pending poll, not a wall-clock
+        // sleep. Two out-of-order completions have already been delivered.
+        let (deadline_tx, deadline_rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_signal = Arc::clone(&dropped);
+        let results = stream::iter([(2usize, "rich duplicate"), (0, "rich first")]).chain(
+            stream::once(async move {
+                let _cancel = DropSignal(drop_signal);
+                deadline_tx.send(()).unwrap();
+                std::future::pending::<(usize, &str)>().await
+            }),
+        );
+        let updates = detail_updates_before(results, async {
+            deadline_rx.await.unwrap();
+        })
+        .await;
+
+        let mut rows = ["first", "fallback", "duplicate"];
+        for (index, value) in updates {
+            rows[index] = value;
+        }
+        assert_eq!(rows, ["rich first", "fallback", "rich duplicate"]);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn detail_enrichment_preserves_repeated_occurrences_and_cached_fallback() {
+        fn sparse_track(id: &str, name: &str, duration: Option<u32>) -> TrackItem {
+            serde_json::from_value(json!({
+                "id": id,
+                "name": name,
+                "duration": duration,
+                "cover": [],
+                "artists": [],
+                "artist_id": null,
+                "album": null,
+                "view_count": null,
+                "track_type": "track",
+                "track_nr": null,
+                "by_va": false
+            }))
+            .unwrap()
+        }
+
+        let directory = std::env::temp_dir().join(format!(
+            "ytm-bridge-detail-cached-{}-{}",
+            std::process::id(),
+            PAGE_CHAIN_REVISION.fetch_add(1, Ordering::Relaxed),
+        ));
+        let state = test_app_state(reqwest::Client::new(), directory.clone());
+        // Saturate optional enrichment admission. This fixture cannot issue
+        // upstream requests, yet the existing cache must still be consulted.
+        let _slots = state
+            .search_background_slots
+            .acquire_many(SEARCH_BACKGROUND_CAP as u32)
+            .await
+            .unwrap();
+        let mut details = sparse_track("repeat", "Other title from details", Some(93));
+        details.album = serde_json::from_value(json!({
+            "id": "other",
+            "name": "Wrong album context"
+        }))
+        .unwrap();
+        track_details_cache_put(&state, "repeat", Some(details));
+        let mapped = enrich_detail_items_budgeted(
+            &state,
+            vec![
+                sparse_track("repeat", "Occurrence 1", None),
+                sparse_track("unmatched", "Fallback", Some(12)),
+                sparse_track("repeat", "Occurrence 2", Some(77)),
+            ],
+            "Album page",
+        )
+        .await;
+        assert!(
+            !mapped.completed,
+            "unresolved rows under saturation are not persistable"
+        );
+        let mapped = mapped.tracks;
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(
+            mapped
+                .iter()
+                .map(|row| row.remote_id.as_str())
+                .collect::<Vec<_>>(),
+            ["repeat", "unmatched", "repeat"]
+        );
+        assert_eq!(
+            mapped
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Occurrence 1", "Fallback", "Occurrence 2"]
+        );
+        assert_eq!(
+            mapped.iter().map(|row| row.duration_ms).collect::<Vec<_>>(),
+            [93_000, 12_000, 77_000]
+        );
+        assert!(mapped.iter().all(|row| row.album == "Album page"));
+
+        // Both known positive (even if the provider omitted some fields) and
+        // known negative cache entries count as completed optional work. The
+        // admission is still saturated so this path cannot reach the network.
+        track_details_cache_put(&state, "unmatched", None);
+        let cached = enrich_detail_items_budgeted(
+            &state,
+            vec![
+                sparse_track("repeat", "Occurrence 3", None),
+                sparse_track("unmatched", "Cached negative", None),
+            ],
+            "Album page",
+        )
+        .await;
+        assert!(cached.completed);
+        assert_eq!(cached.tracks.len(), 2);
+        assert_eq!(cached.tracks[0].duration_ms, 93_000);
+        assert_eq!(cached.tracks[1].duration_ms, 0);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn timing_stages_are_static_route_templates_only() {
+        assert_eq!(
+            route_timing_stage("/v1/artists/{id}/tracks"),
+            Some("artist_tracks")
+        );
+        assert_eq!(route_timing_stage("/v1/artists/{id}"), Some("artist"));
+        assert_eq!(route_timing_stage("/v1/streams/resolve"), Some("resolve"));
+        assert_eq!(route_timing_stage("/v1/artists/private-id"), None);
+        assert_eq!(route_timing_stage("/v1/auth/status"), None);
+    }
 
     #[test]
     fn listener_accepts_only_literal_loopback_and_formats_ipv6() {
